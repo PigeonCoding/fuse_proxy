@@ -28,12 +28,61 @@ String_Builder Temp2 = {0};
 static const char *proxy_loc = ".proxy/";
 char cwd[PATH_MAX] = {0};
 
-// static const char *source_dir;
+/* replace '/' with '_' */
+static int get_flat_path(const char *fuse_path, char local_path[PATH_MAX]) {
+  char flat_name[PATH_MAX];
+  int i = 0;
+  for (const char *c = fuse_path; *c != '\0' && i < PATH_MAX - 1; c++) {
+    if (*c == '/') {
+      flat_name[i++] = '_';
+    } else {
+      flat_name[i++] = *c;
+    }
+  }
+  flat_name[i] = '\0';
 
-/* Resolve a path supplied by FUSE relative to the backing directory. */
-static int get_real_path(const char *fuse_path, char real_path[PATH_MAX]) {
+  int length = snprintf(local_path, PATH_MAX, "%s/%s/%s", cwd, destination_local.items, flat_name);
+  return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
+}
+
+/* Resolve path in the original FUSE source folder */
+static int get_real_path_source(const char *fuse_path, char real_path[PATH_MAX]) {
   int length = snprintf(real_path, PATH_MAX, "%s%s", source.items, fuse_path);
   return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
+}
+
+/* Combined Resolver: checks local clone first, falls back to source */
+static int get_real_path(const char *fuse_path, char real_path[PATH_MAX]) {
+  char local_path[PATH_MAX];
+  int res = get_flat_path(fuse_path, local_path);
+
+  if (res == 0 && access(local_path, F_OK) == 0) {
+    strncpy(real_path, local_path, PATH_MAX);
+    return 0;
+  }
+
+  return get_real_path_source(fuse_path, real_path);
+}
+
+/* Ensures a file is copied to the local clone before destructive actions */
+static int ensure_local(const char *fuse_path, char local_path[PATH_MAX]) {
+  int res = get_flat_path(fuse_path, local_path);
+  if (res != 0) return res;
+
+  // If it doesn't exist locally, copy it from source
+  if (access(local_path, F_OK) != 0) {
+    char src_path[PATH_MAX];
+    res = get_real_path_source(fuse_path, src_path);
+    if (res != 0) return res;
+
+    if (access(src_path, F_OK) == 0) {
+      printf("CoW: Copying %s -> %s\n", src_path, local_path);
+      if (!copy_file(src_path, local_path)) {
+        return -EIO;
+      }
+    }
+  }
+  return 0;
 }
 
 static int pass_getattr(const char *path, struct stat *stbuf,
@@ -63,7 +112,7 @@ static int pass_readlink(const char *path, char *buf, size_t size) {
 
 static int pass_mknod(const char *path, mode_t mode, dev_t rdev) {
   char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
+  int result = get_flat_path(path, real_path);
   if (result != 0)
     return result;
   if (S_ISREG(mode)) {
@@ -150,11 +199,15 @@ static int pass_chown(const char *path, uid_t uid, gid_t gid,
 static int pass_truncate(const char *path, off_t size,
                          struct fuse_file_info *fi) {
   char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return fi ? (ftruncate(fi->fh, size) == -1 ? -errno : 0)
-            : (truncate(real_path, size) == -1 ? -errno : 0);
+  int result;
+  if (fi) {
+    return ftruncate(fi->fh, size) == -1 ? -errno : 0;
+  } else {
+    // Truncating a path requires Copy-on-Write first so we modify local clone
+    result = ensure_local(path, real_path);
+    if (result != 0) return result;
+    return truncate(real_path, size) == -1 ? -errno : 0;
+  }
 }
 
 static int pass_utimens(const char *path, const struct timespec times[2],
@@ -171,9 +224,19 @@ static int pass_utimens(const char *path, const struct timespec times[2],
 
 static int pass_open(const char *path, struct fuse_file_info *fi) {
   char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
+  int result;
+
+  // Trigger copy-on-write IMMEDIATELY if opened with write intent
+  int access_mode = fi->flags & O_ACCMODE;
+  if (access_mode == O_WRONLY || access_mode == O_RDWR) {
+    result = ensure_local(path, real_path);
+  } else {
+    result = get_real_path(path, real_path);
+  }
+
   if (result != 0)
     return result;
+
   int fd = open(real_path, fi->flags);
   if (fd == -1)
     return -errno;
@@ -184,7 +247,7 @@ static int pass_open(const char *path, struct fuse_file_info *fi) {
 static int pass_create(const char *path, mode_t mode,
                        struct fuse_file_info *fi) {
   char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
+  int result = get_flat_path(path, real_path);
   if (result != 0)
     return result;
   int fd = open(real_path, fi->flags | O_CREAT, mode);
@@ -198,6 +261,14 @@ static int pass_read(const char *path, char *buf, size_t size, off_t offset,
                      struct fuse_file_info *fi) {
   (void)path;
   ssize_t result = pread((int)fi->fh, buf, size, offset);
+  return result == -1 ? -errno : (int)result;
+}
+
+static int pass_write(const char *path, const char *buf, size_t size,
+                      off_t offset, struct fuse_file_info *fi) {
+  (void)path;
+  // File descriptor fi->fh already safely targets the local clone!
+  ssize_t result = pwrite((int)fi->fh, buf, size, offset);
   return result == -1 ? -errno : (int)result;
 }
 
@@ -361,46 +432,6 @@ static off_t pass_lseek(const char *path, off_t offset, int whence,
   return result == -1 ? -errno : result;
 }
 
-static int pass_write(const char *path, const char *buf, size_t size,
-                      off_t offset, struct fuse_file_info *fi) {
-  (void)fi;
-  Temp.count = 0;
-  Temp2.count = 0;
-
-  for (const char *c = path; *c != 0; c++) {
-    if (*c != '/') {
-      sb_append(&Temp2, *c);
-    } else {
-      sb_append(&Temp2, '_');
-    }
-  }
-  sb_append_null(&Temp2);
-
-  sb_appendf(&Temp, "%s/%s/%s", cwd, destination_local.items, Temp2.items);
-
-  size_t s2 = source.count;
-  sb_appendf(&source, "%s", path);
-  printf("Copying source: %s -> %s\n", source.items, Temp.items);
-
-  if (!copy_file(source.items, Temp.items)) {
-    source.count = s2;
-    return -EIO;
-  }
-
-  int fd = open(Temp.items, O_WRONLY);
-  if (fd < 0) {
-    source.count = s2;
-    return -errno;
-  }
-
-  printf("Writing %zu bytes at offset %ld\n", size, offset);
-  ssize_t result = pwrite(fd, buf, size, offset);
-
-  close(fd);
-  source.count = s2;
-
-  return result == -1 ? -errno : (int)result;
-}
 static const struct fuse_operations pass_oper = {
     .getattr = pass_getattr,
     .readlink = pass_readlink,
@@ -460,7 +491,7 @@ int main(int argc, char *argv[]) {
   nob_mkdir_if_not_exists(destination_local.items);
 
   sb_append_cstr(&source, argv[1]);
-  sb_append_null(&destination);
+  sb_append_null(&source);
 
   if (getcwd(cwd, sizeof(cwd)) == NULL) {
     perror("getcwd() error");
