@@ -1,120 +1,409 @@
+#define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/types.h>
+#include <sys/xattr.h>
+#include <time.h>
 #include <unistd.h>
 
-// Define the actual directory on your host machine to read from
-char *source_dir = "/tmp/t";
+static const char *source_dir;
 
-// Helper function to resolve a FUSE path to the real host path
-static void get_real_path(const char *fuse_path, char *real_path) {
-  sprintf(real_path, "%s%s", source_dir, fuse_path);
+/* Resolve a path supplied by FUSE relative to the backing directory. */
+static int get_real_path(const char *fuse_path, char real_path[PATH_MAX]) {
+  int length = snprintf(real_path, PATH_MAX, "%s%s", source_dir, fuse_path);
+  return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
 }
 
-// 1. Get File Attributes from the host
 static int pass_getattr(const char *path, struct stat *stbuf,
                         struct fuse_file_info *fi) {
   (void)fi;
   char real_path[PATH_MAX];
-  get_real_path(path, real_path);
-
-  // Call standard lstat on the real file path
-  if (lstat(real_path, stbuf) == -1) {
-    return -errno; // Return the negative error code to FUSE
-  }
-  return 0;
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return lstat(real_path, stbuf) == -1 ? -errno : 0;
 }
 
-// 2. Read Directory Contents from the host
-static int pass_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
-                        off_t offset, struct fuse_file_info *fi,
-                        enum fuse_readdir_flags flags) {
-  (void)offset;
-  (void)fi;
-  (void)flags;
-
+static int pass_readlink(const char *path, char *buf, size_t size) {
   char real_path[PATH_MAX];
-  get_real_path(path, real_path);
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  if (size == 0)
+    return -EINVAL;
 
-  DIR *dp = opendir(real_path);
-  if (dp == NULL) {
+  ssize_t length = readlink(real_path, buf, size - 1);
+  if (length == -1)
     return -errno;
-  }
-
-  struct dirent *de;
-  while ((de = readdir(dp)) != NULL) {
-    struct stat st;
-    memset(&st, 0, sizeof(st));
-    st.st_ino = de->d_ino;
-    st.st_mode = de->d_type << 12; // Convert dirent type to stat mode
-
-    // Fill FUSE buffer with the file names found in the source directory
-    if (filler(buf, de->d_name, &st, 0, 0)) {
-      break;
-    }
-  }
-
-  closedir(dp);
+  buf[length] = '\0';
   return 0;
 }
 
-// 3. Open File on the host
+static int pass_mknod(const char *path, mode_t mode, dev_t rdev) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  if (S_ISREG(mode)) {
+    int fd = open(real_path, O_CREAT | O_EXCL | O_WRONLY, mode);
+    if (fd == -1)
+      return -errno;
+    if (close(fd) == -1)
+      return -errno;
+    return 0;
+  }
+  return mknod(real_path, mode, rdev) == -1 ? -errno : 0;
+}
+
+static int pass_mkdir(const char *path, mode_t mode) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return mkdir(real_path, mode) == -1 ? -errno : 0;
+}
+
+static int pass_unlink(const char *path) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return unlink(real_path) == -1 ? -errno : 0;
+}
+
+static int pass_rmdir(const char *path) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return rmdir(real_path) == -1 ? -errno : 0;
+}
+
+static int pass_symlink(const char *from, const char *to) {
+  char real_to[PATH_MAX];
+  int result = get_real_path(to, real_to);
+  if (result != 0)
+    return result;
+  return symlink(from, real_to) == -1 ? -errno : 0;
+}
+
+static int pass_rename(const char *from, const char *to, unsigned int flags) {
+  if (flags != 0)
+    return -EINVAL;
+  char real_from[PATH_MAX], real_to[PATH_MAX];
+  int result = get_real_path(from, real_from);
+  if (result != 0 || (result = get_real_path(to, real_to)) != 0)
+    return result;
+  return rename(real_from, real_to) == -1 ? -errno : 0;
+}
+
+static int pass_link(const char *from, const char *to) {
+  char real_from[PATH_MAX], real_to[PATH_MAX];
+  int result = get_real_path(from, real_from);
+  if (result != 0 || (result = get_real_path(to, real_to)) != 0)
+    return result;
+  return link(real_from, real_to) == -1 ? -errno : 0;
+}
+
+static int pass_chmod(const char *path, mode_t mode,
+                      struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return fi ? (fchmod(fi->fh, mode) == -1 ? -errno : 0)
+            : (chmod(real_path, mode) == -1 ? -errno : 0);
+}
+
+static int pass_chown(const char *path, uid_t uid, gid_t gid,
+                      struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return fi ? (fchown(fi->fh, uid, gid) == -1 ? -errno : 0)
+            : (lchown(real_path, uid, gid) == -1 ? -errno : 0);
+}
+
+static int pass_truncate(const char *path, off_t size,
+                         struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return fi ? (ftruncate(fi->fh, size) == -1 ? -errno : 0)
+            : (truncate(real_path, size) == -1 ? -errno : 0);
+}
+
+static int pass_utimens(const char *path, const struct timespec times[2],
+                        struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return fi ? (futimens(fi->fh, times) == -1 ? -errno : 0)
+            : (utimensat(AT_FDCWD, real_path, times, AT_SYMLINK_NOFOLLOW) == -1
+                   ? -errno
+                   : 0);
+}
+
 static int pass_open(const char *path, struct fuse_file_info *fi) {
   char real_path[PATH_MAX];
-  get_real_path(path, real_path);
-
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
   int fd = open(real_path, fi->flags);
-  if (fd == -1) {
+  if (fd == -1)
     return -errno;
-  }
-
-  // Store the real file descriptor inside the FUSE file info
-  // so we don't have to reopen it during 'read'
-  fi->fh = fd;
+  fi->fh = (uint64_t)fd;
   return 0;
 }
 
-// 4. Read File Content from the host file descriptor
+static int pass_create(const char *path, mode_t mode,
+                       struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  int fd = open(real_path, fi->flags | O_CREAT, mode);
+  if (fd == -1)
+    return -errno;
+  fi->fh = (uint64_t)fd;
+  return 0;
+}
+
 static int pass_read(const char *path, char *buf, size_t size, off_t offset,
                      struct fuse_file_info *fi) {
   (void)path;
-
-  // Read directly from the file descriptor stored during 'open' using pread
-  int res = pread(fi->fh, buf, size, offset);
-  if (res == -1) {
-    return -errno;
-  }
-
-  return res; // Returns bytes actually read
+  ssize_t result = pread((int)fi->fh, buf, size, offset);
+  return result == -1 ? -errno : (int)result;
 }
 
-// 5. Release (Close) File
+static int pass_write(const char *path, const char *buf, size_t size,
+                      off_t offset, struct fuse_file_info *fi) {
+  (void)path;
+  ssize_t result = pwrite((int)fi->fh, buf, size, offset);
+  return result == -1 ? -errno : (int)result;
+}
+
+static int pass_statfs(const char *path, struct statvfs *stbuf) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return statvfs(real_path, stbuf) == -1 ? -errno : 0;
+}
+
 static int pass_release(const char *path, struct fuse_file_info *fi) {
   (void)path;
-  close(fi->fh); // Close the real host file descriptor
+  return close((int)fi->fh) == -1 ? -errno : 0;
+}
+
+static int pass_flush(const char *path, struct fuse_file_info *fi) {
+  (void)path;
+  int fd = dup((int)fi->fh);
+  if (fd == -1)
+    return -errno;
+  return close(fd) == -1 ? -errno : 0;
+}
+
+static int pass_fsync(const char *path, int datasync,
+                      struct fuse_file_info *fi) {
+  (void)path;
+  int result = datasync ? fdatasync((int)fi->fh) : fsync((int)fi->fh);
+  return result == -1 ? -errno : 0;
+}
+
+static int pass_opendir(const char *path, struct fuse_file_info *fi) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  DIR *dir = opendir(real_path);
+  if (dir == NULL)
+    return -errno;
+  fi->fh = (uint64_t)(uintptr_t)dir;
   return 0;
+}
+
+static int pass_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
+                        off_t offset, struct fuse_file_info *fi,
+                        enum fuse_readdir_flags flags) {
+  (void)path;
+  (void)flags;
+  DIR *dir = (DIR *)(uintptr_t)fi->fh;
+  if (dir == NULL)
+    return -EBADF;
+  if (offset != 0)
+    seekdir(dir, offset);
+
+  errno = 0;
+  struct dirent *entry;
+  while ((entry = readdir(dir)) != NULL) {
+    struct stat st = {0};
+    st.st_ino = entry->d_ino;
+    st.st_mode = entry->d_type << 12;
+    off_t next = telldir(dir);
+    if (filler(buf, entry->d_name, &st, next, 0) != 0)
+      break;
+  }
+  return errno == 0 ? 0 : -errno;
+}
+
+static int pass_releasedir(const char *path, struct fuse_file_info *fi) {
+  (void)path;
+  return closedir((DIR *)(uintptr_t)fi->fh) == -1 ? -errno : 0;
+}
+
+static int pass_fsyncdir(const char *path, int datasync,
+                         struct fuse_file_info *fi) {
+  (void)path;
+  int fd = dirfd((DIR *)(uintptr_t)fi->fh);
+  if (fd == -1)
+    return -errno;
+  int result = datasync ? fdatasync(fd) : fsync(fd);
+  return result == -1 ? -errno : 0;
+}
+
+static int pass_access(const char *path, int mask) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return access(real_path, mask) == -1 ? -errno : 0;
+}
+
+static int pass_setxattr(const char *path, const char *name, const char *value,
+                         size_t size, int flags) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return lsetxattr(real_path, name, value, size, flags) == -1 ? -errno : 0;
+}
+
+static int pass_getxattr(const char *path, const char *name, char *value,
+                         size_t size) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  ssize_t length = lgetxattr(real_path, name, value, size);
+  return length == -1 ? -errno : (int)length;
+}
+
+static int pass_listxattr(const char *path, char *list, size_t size) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  ssize_t length = llistxattr(real_path, list, size);
+  return length == -1 ? -errno : (int)length;
+}
+
+static int pass_removexattr(const char *path, const char *name) {
+  char real_path[PATH_MAX];
+  int result = get_real_path(path, real_path);
+  if (result != 0)
+    return result;
+  return lremovexattr(real_path, name) == -1 ? -errno : 0;
+}
+
+static int pass_lock(const char *path, struct fuse_file_info *fi, int cmd,
+                     struct flock *lock) {
+  (void)path;
+  return fcntl((int)fi->fh, cmd, lock) == -1 ? -errno : 0;
+}
+
+static int pass_flock(const char *path, struct fuse_file_info *fi,
+                      int operation) {
+  (void)path;
+  return flock((int)fi->fh, operation) == -1 ? -errno : 0;
+}
+
+static int pass_fallocate(const char *path, int mode, off_t offset,
+                          off_t length, struct fuse_file_info *fi) {
+  (void)path;
+  return fallocate((int)fi->fh, mode, offset, length) == -1 ? -errno : 0;
+}
+
+static ssize_t pass_copy_file_range(const char *path_in,
+                                    struct fuse_file_info *fi_in,
+                                    off_t offset_in, const char *path_out,
+                                    struct fuse_file_info *fi_out,
+                                    off_t offset_out, size_t size, int flags) {
+  (void)path_in;
+  (void)path_out;
+  ssize_t result = copy_file_range((int)fi_in->fh, &offset_in, (int)fi_out->fh,
+                                   &offset_out, size, flags);
+  return result == -1 ? -errno : result;
+}
+
+static off_t pass_lseek(const char *path, off_t offset, int whence,
+                        struct fuse_file_info *fi) {
+  (void)path;
+  off_t result = lseek((int)fi->fh, offset, whence);
+  return result == -1 ? -errno : result;
 }
 
 static const struct fuse_operations pass_oper = {
     .getattr = pass_getattr,
-    .readdir = pass_readdir,
+    .readlink = pass_readlink,
+    .mknod = pass_mknod,
+    .mkdir = pass_mkdir,
+    .unlink = pass_unlink,
+    .rmdir = pass_rmdir,
+    .symlink = pass_symlink,
+    .rename = pass_rename,
+    .link = pass_link,
+    .chmod = pass_chmod,
+    .chown = pass_chown,
+    .truncate = pass_truncate,
+    .utimens = pass_utimens,
     .open = pass_open,
+    .create = pass_create,
     .read = pass_read,
+    .write = pass_write,
+    .statfs = pass_statfs,
     .release = pass_release,
+    .flush = pass_flush,
+    .fsync = pass_fsync,
+    .opendir = pass_opendir,
+    .readdir = pass_readdir,
+    .releasedir = pass_releasedir,
+    .fsyncdir = pass_fsyncdir,
+    .access = pass_access,
+    .setxattr = pass_setxattr,
+    .getxattr = pass_getxattr,
+    .listxattr = pass_listxattr,
+    .removexattr = pass_removexattr,
+    .lock = pass_lock,
+    .flock = pass_flock,
+    .fallocate = pass_fallocate,
+    .copy_file_range = pass_copy_file_range,
+    .lseek = pass_lseek,
 };
 
 int main(int argc, char *argv[]) {
-
+  if (argc < 3) {
+    fprintf(stderr, "usage: %s <source-dir> <mountpoint> [FUSE options]\\n",
+            argv[0]);
+    return 2;
+  }
   source_dir = argv[1];
   argc--;
   argv[1] = argv[0];
   argv++;
-  printf("%s\n", source_dir);
-
   return fuse_main(argc, argv, &pass_oper, NULL);
 }
