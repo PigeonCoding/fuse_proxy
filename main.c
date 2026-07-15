@@ -1,505 +1,687 @@
-#define _GNU_SOURCE
 #define FUSE_USE_VERSION 31
 
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
-#include <limits.h>
-#include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
-#include <sys/file.h>
 #include <sys/stat.h>
-#include <sys/statvfs.h>
 #include <sys/types.h>
-#include <sys/xattr.h>
-#include <time.h>
 #include <unistd.h>
 
-#define NOB_IMPLEMENTATION
-#include "nob.h"
+#ifndef PATH_MAX
+#define PATH_MAX 4096
+#endif
 
-String_Builder destination = {0};
-String_Builder destination_local = {0};
-String_Builder source = {0};
-String_Builder Temp = {0};
-String_Builder Temp2 = {0};
-static const char *proxy_loc = ".proxy/";
-char cwd[PATH_MAX] = {0};
+// A larger buffer limit specifically for combined paths (e.g., directory +
+// filename)
+#define PATH_MAX_COMBINED (PATH_MAX * 2)
 
-/* replace '/' with '_' */
-static int get_flat_path(const char *fuse_path, char local_path[PATH_MAX]) {
+// Global configuration paths
+static char g_source_path[PATH_MAX];
+static char g_local_path[PATH_MAX];
+
+/* -------------------------------------------------------------------------- */
+/*                               Helper Functions                            */
+/* -------------------------------------------------------------------------- */
+
+// Converts a FUSE path (e.g. "/foo/bar") to its flat representation
+// inside the local directory. out_path must be of size PATH_MAX_COMBINED.
+static void get_flat_local_path(const char *fuse_path, char *out_path) {
   char flat_name[PATH_MAX];
-  int i = 0;
-  for (const char *c = fuse_path; *c != '\0' && i < PATH_MAX - 1; c++) {
-    if (*c == '/') {
+  size_t i = 0;
+
+  const char *p = (fuse_path[0] == '/') ? fuse_path + 1 : fuse_path;
+
+  if (*p == '\0') {
+    snprintf(out_path, PATH_MAX_COMBINED, "%s", g_local_path);
+    return;
+  }
+
+  while (*p && i < PATH_MAX - 1) {
+    if (*p == '/') {
       flat_name[i++] = '_';
     } else {
-      flat_name[i++] = *c;
+      flat_name[i++] = *p;
     }
+    p++;
   }
   flat_name[i] = '\0';
 
-  int length = snprintf(local_path, PATH_MAX, "%s/%s/%s", cwd, destination_local.items, flat_name);
-  return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
+  snprintf(out_path, PATH_MAX_COMBINED, "%s/%s", g_local_path, flat_name);
 }
 
-/* Resolve path in the original FUSE source folder */
-static int get_real_path_source(const char *fuse_path, char real_path[PATH_MAX]) {
-  int length = snprintf(real_path, PATH_MAX, "%s%s", source.items, fuse_path);
-  return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
+// Builds the absolute path to the read-only source directory.
+// out_path must be of size PATH_MAX_COMBINED.
+static void get_source_path(const char *fuse_path, char *out_path) {
+  snprintf(out_path, PATH_MAX_COMBINED, "%s%s", g_source_path, fuse_path);
 }
 
-/* Combined Resolver: checks local clone first, falls back to source */
-static int get_real_path(const char *fuse_path, char real_path[PATH_MAX]) {
-  char local_path[PATH_MAX];
-  int res = get_flat_path(fuse_path, local_path);
+// Checks if a path is marked as deleted (tombstoned) in local storage
+static int is_tombstoned(const char *fuse_path) {
+  char tomb_path[PATH_MAX_COMBINED + 16];
+  get_flat_local_path(fuse_path, tomb_path);
+  strncat(tomb_path, ".deleted", 15);
+  return (access(tomb_path, F_OK) == 0);
+}
 
-  if (res == 0 && access(local_path, F_OK) == 0) {
-    strncpy(real_path, local_path, PATH_MAX);
-    return 0;
+// Creates a tombstone marker for a deleted file
+static int create_tombstone(const char *fuse_path) {
+  char tomb_path[PATH_MAX_COMBINED + 16];
+  get_flat_local_path(fuse_path, tomb_path);
+  strncat(tomb_path, ".deleted", 15);
+
+  int fd = open(tomb_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+  if (fd < 0)
+    return -errno;
+  close(fd);
+  return 0;
+}
+
+// Removes a tombstone marker if it exists
+static void remove_tombstone(const char *fuse_path) {
+  char tomb_path[PATH_MAX_COMBINED + 16];
+  get_flat_local_path(fuse_path, tomb_path);
+  strncat(tomb_path, ".deleted", 15);
+  unlink(tomb_path);
+}
+
+// Physically copies a file from source to the local overlay (CoW)
+static int copy_file(const char *src_path, const char *dest_path, mode_t mode) {
+  int src_fd = open(src_path, O_RDONLY);
+  if (src_fd < 0)
+    return -errno;
+
+  int dest_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, mode);
+  if (dest_fd < 0) {
+    int err = -errno;
+    close(src_fd);
+    return err;
   }
 
-  return get_real_path_source(fuse_path, real_path);
-}
-
-/* Ensures a file is copied to the local clone before destructive actions */
-static int ensure_local(const char *fuse_path, char local_path[PATH_MAX]) {
-  int res = get_flat_path(fuse_path, local_path);
-  if (res != 0) return res;
-
-  // If it doesn't exist locally, copy it from source
-  if (access(local_path, F_OK) != 0) {
-    char src_path[PATH_MAX];
-    res = get_real_path_source(fuse_path, src_path);
-    if (res != 0) return res;
-
-    if (access(src_path, F_OK) == 0) {
-      printf("CoW: Copying %s -> %s\n", src_path, local_path);
-      if (!copy_file(src_path, local_path)) {
-        return -EIO;
-      }
+  char buf[8192];
+  ssize_t n_read;
+  while ((n_read = read(src_fd, buf, sizeof(buf))) > 0) {
+    ssize_t n_written = write(dest_fd, buf, n_read);
+    if (n_written != n_read) {
+      int err = (n_written < 0) ? -errno : -ENOSPC;
+      close(src_fd);
+      close(dest_fd);
+      unlink(dest_path);
+      return err;
     }
   }
+
+  close(src_fd);
+  close(dest_fd);
   return 0;
 }
 
-static int pass_getattr(const char *path, struct stat *stbuf,
-                        struct fuse_file_info *fi) {
-  (void)fi;
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return lstat(real_path, stbuf) == -1 ? -errno : 0;
-}
+// Ensures a file exists locally in the writable overlay.
+static int ensure_local(const char *fuse_path, char *out_local_path) {
+  get_flat_local_path(fuse_path, out_local_path);
 
-static int pass_readlink(const char *path, char *buf, size_t size) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  if (size == 0)
-    return -EINVAL;
-
-  ssize_t length = readlink(real_path, buf, size - 1);
-  if (length == -1)
-    return -errno;
-  buf[length] = '\0';
-  return 0;
-}
-
-static int pass_mknod(const char *path, mode_t mode, dev_t rdev) {
-  char real_path[PATH_MAX];
-  int result = get_flat_path(path, real_path);
-  if (result != 0)
-    return result;
-  if (S_ISREG(mode)) {
-    int fd = open(real_path, O_CREAT | O_EXCL | O_WRONLY, mode);
-    if (fd == -1)
-      return -errno;
-    if (close(fd) == -1)
-      return -errno;
+  if (access(out_local_path, F_OK) == 0) {
     return 0;
   }
-  return mknod(real_path, mode, rdev) == -1 ? -errno : 0;
-}
 
-static int pass_mkdir(const char *path, mode_t mode) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return mkdir(real_path, mode) == -1 ? -errno : 0;
-}
-
-static int pass_unlink(const char *path) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return unlink(real_path) == -1 ? -errno : 0;
-}
-
-static int pass_rmdir(const char *path) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return rmdir(real_path) == -1 ? -errno : 0;
-}
-
-static int pass_symlink(const char *from, const char *to) {
-  char real_to[PATH_MAX];
-  int result = get_real_path(to, real_to);
-  if (result != 0)
-    return result;
-  return symlink(from, real_to) == -1 ? -errno : 0;
-}
-
-static int pass_rename(const char *from, const char *to, unsigned int flags) {
-  if (flags != 0)
-    return -EINVAL;
-  char real_from[PATH_MAX], real_to[PATH_MAX];
-  int result = get_real_path(from, real_from);
-  if (result != 0 || (result = get_real_path(to, real_to)) != 0)
-    return result;
-  return rename(real_from, real_to) == -1 ? -errno : 0;
-}
-
-static int pass_link(const char *from, const char *to) {
-  char real_from[PATH_MAX], real_to[PATH_MAX];
-  int result = get_real_path(from, real_from);
-  if (result != 0 || (result = get_real_path(to, real_to)) != 0)
-    return result;
-  return link(real_from, real_to) == -1 ? -errno : 0;
-}
-
-static int pass_chmod(const char *path, mode_t mode,
-                      struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return fi ? (fchmod(fi->fh, mode) == -1 ? -errno : 0)
-            : (chmod(real_path, mode) == -1 ? -errno : 0);
-}
-
-static int pass_chown(const char *path, uid_t uid, gid_t gid,
-                      struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return fi ? (fchown(fi->fh, uid, gid) == -1 ? -errno : 0)
-            : (lchown(real_path, uid, gid) == -1 ? -errno : 0);
-}
-
-static int pass_truncate(const char *path, off_t size,
-                         struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result;
-  if (fi) {
-    return ftruncate(fi->fh, size) == -1 ? -errno : 0;
-  } else {
-    // Truncating a path requires Copy-on-Write first so we modify local clone
-    result = ensure_local(path, real_path);
-    if (result != 0) return result;
-    return truncate(real_path, size) == -1 ? -errno : 0;
-  }
-}
-
-static int pass_utimens(const char *path, const struct timespec times[2],
-                        struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return fi ? (futimens(fi->fh, times) == -1 ? -errno : 0)
-            : (utimensat(AT_FDCWD, real_path, times, AT_SYMLINK_NOFOLLOW) == -1
-                   ? -errno
-                   : 0);
-}
-
-static int pass_open(const char *path, struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result;
-
-  // Trigger copy-on-write IMMEDIATELY if opened with write intent
-  int access_mode = fi->flags & O_ACCMODE;
-  if (access_mode == O_WRONLY || access_mode == O_RDWR) {
-    result = ensure_local(path, real_path);
-  } else {
-    result = get_real_path(path, real_path);
+  if (is_tombstoned(fuse_path)) {
+    return -ENOENT;
   }
 
-  if (result != 0)
-    return result;
+  char src_path[PATH_MAX_COMBINED];
+  get_source_path(fuse_path, src_path);
+
+  struct stat st;
+  if (stat(src_path, &st) < 0) {
+    return -errno;
+  }
+
+  if (S_ISREG(st.st_mode)) {
+    int res = copy_file(src_path, out_local_path, st.st_mode);
+    if (res < 0)
+      return res;
+  } else if (S_ISDIR(st.st_mode)) {
+    char dir_marker[PATH_MAX_COMBINED + 16];
+    snprintf(dir_marker, sizeof(dir_marker), "%s.dir", out_local_path);
+    int fd = open(dir_marker, O_CREAT | O_WRONLY | O_TRUNC, st.st_mode);
+    if (fd < 0)
+      return -errno;
+    close(fd);
+  }
+
+  return 0;
+}
+
+// Resolves the path to use for read-only operations
+static int get_real_path(const char *fuse_path, char *out_path) {
+  if (is_tombstoned(fuse_path)) {
+    return -ENOENT;
+  }
+
+  get_flat_local_path(fuse_path, out_path);
+  if (access(out_path, F_OK) == 0) {
+    return 0;
+  }
+
+  get_source_path(fuse_path, out_path);
+  if (access(out_path, F_OK) == 0) {
+    return 0;
+  }
+
+  return -ENOENT;
+}
+
+/* -------------------------------------------------------------------------- */
+/*                               FUSE Callbacks                               */
+/* -------------------------------------------------------------------------- */
+
+static int cow_getattr(const char *path, struct stat *stbuf,
+                       struct fuse_file_info *fi) {
+  (void)fi;
+  char real_path[PATH_MAX_COMBINED];
+  int res = get_real_path(path, real_path);
+  if (res < 0)
+    return res;
+
+  // Use lstat instead of stat so symlink metadata isn't followed
+  if (lstat(real_path, stbuf) < 0) {
+    return -errno;
+  }
+  return 0;
+}
+static int cow_open(const char *path, struct fuse_file_info *fi) {
+  char local_path[PATH_MAX_COMBINED];
+
+  if ((fi->flags & O_ACCMODE) != O_RDONLY) {
+    int res = ensure_local(path, local_path);
+    if (res < 0)
+      return res;
+
+    int fd = open(local_path, fi->flags);
+    if (fd < 0)
+      return -errno;
+    fi->fh = fd;
+    return 0;
+  }
+
+  char real_path[PATH_MAX_COMBINED];
+  int res = get_real_path(path, real_path);
+  if (res < 0)
+    return res;
 
   int fd = open(real_path, fi->flags);
-  if (fd == -1)
+  if (fd < 0)
     return -errno;
-  fi->fh = (uint64_t)fd;
+  fi->fh = fd;
   return 0;
 }
 
-static int pass_create(const char *path, mode_t mode,
-                       struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result = get_flat_path(path, real_path);
-  if (result != 0)
-    return result;
-  int fd = open(real_path, fi->flags | O_CREAT, mode);
-  if (fd == -1)
-    return -errno;
-  fi->fh = (uint64_t)fd;
-  return 0;
-}
+static int cow_symlink(const char *to, const char *from) {
+  char local_from[PATH_MAX_COMBINED];
+  get_flat_local_path(from, local_from);
 
-static int pass_read(const char *path, char *buf, size_t size, off_t offset,
-                     struct fuse_file_info *fi) {
-  (void)path;
-  ssize_t result = pread((int)fi->fh, buf, size, offset);
-  return result == -1 ? -errno : (int)result;
-}
-
-static int pass_write(const char *path, const char *buf, size_t size,
-                      off_t offset, struct fuse_file_info *fi) {
-  (void)path;
-  // File descriptor fi->fh already safely targets the local clone!
-  ssize_t result = pwrite((int)fi->fh, buf, size, offset);
-  return result == -1 ? -errno : (int)result;
-}
-
-static int pass_statfs(const char *path, struct statvfs *stbuf) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return statvfs(real_path, stbuf) == -1 ? -errno : 0;
-}
-
-static int pass_release(const char *path, struct fuse_file_info *fi) {
-  (void)path;
-  return close((int)fi->fh) == -1 ? -errno : 0;
-}
-
-static int pass_flush(const char *path, struct fuse_file_info *fi) {
-  (void)path;
-  int fd = dup((int)fi->fh);
-  if (fd == -1)
-    return -errno;
-  return close(fd) == -1 ? -errno : 0;
-}
-
-static int pass_fsync(const char *path, int datasync,
-                      struct fuse_file_info *fi) {
-  (void)path;
-  int result = datasync ? fdatasync((int)fi->fh) : fsync((int)fi->fh);
-  return result == -1 ? -errno : 0;
-}
-
-static int pass_opendir(const char *path, struct fuse_file_info *fi) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  DIR *dir = opendir(real_path);
-  if (dir == NULL)
-    return -errno;
-  fi->fh = (uint64_t)(uintptr_t)dir;
-  return 0;
-}
-
-static int pass_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
-                        off_t offset, struct fuse_file_info *fi,
-                        enum fuse_readdir_flags flags) {
-  (void)path;
-  (void)flags;
-  DIR *dir = (DIR *)(uintptr_t)fi->fh;
-  if (dir == NULL)
-    return -EBADF;
-  if (offset != 0)
-    seekdir(dir, offset);
-
-  errno = 0;
-  struct dirent *entry;
-  while ((entry = readdir(dir)) != NULL) {
-    struct stat st = {0};
-    st.st_ino = entry->d_ino;
-    st.st_mode = entry->d_type << 12;
-    off_t next = telldir(dir);
-    if (filler(buf, entry->d_name, &st, next, 0) != 0)
-      break;
+  if (is_tombstoned(from)) {
+    remove_tombstone(from);
   }
-  return errno == 0 ? 0 : -errno;
-}
 
-static int pass_releasedir(const char *path, struct fuse_file_info *fi) {
-  (void)path;
-  return closedir((DIR *)(uintptr_t)fi->fh) == -1 ? -errno : 0;
-}
-
-static int pass_fsyncdir(const char *path, int datasync,
-                         struct fuse_file_info *fi) {
-  (void)path;
-  int fd = dirfd((DIR *)(uintptr_t)fi->fh);
-  if (fd == -1)
+  if (symlink(to, local_from) < 0)
     return -errno;
-  int result = datasync ? fdatasync(fd) : fsync(fd);
-  return result == -1 ? -errno : 0;
+  return 0;
 }
 
-static int pass_access(const char *path, int mask) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return access(real_path, mask) == -1 ? -errno : 0;
+static int cow_readlink(const char *path, char *buf, size_t size) {
+  char real_path[PATH_MAX_COMBINED];
+  int res = get_real_path(path, real_path);
+  if (res < 0)
+    return res;
+
+  ssize_t len = readlink(real_path, buf, size - 1);
+  if (len < 0)
+    return -errno;
+
+  buf[len] = '\0'; // Ensure null-termination
+  return 0;
 }
 
-static int pass_setxattr(const char *path, const char *name, const char *value,
-                         size_t size, int flags) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return lsetxattr(real_path, name, value, size, flags) == -1 ? -errno : 0;
+static int cow_link(const char *from, const char *to) {
+  char local_from[PATH_MAX_COMBINED];
+  char local_to[PATH_MAX_COMBINED];
+
+  // Ensure the source file is copied to the local overlay before linking it
+  int res = ensure_local(from, local_from);
+  if (res < 0)
+    return res;
+
+  get_flat_local_path(to, local_to);
+  if (is_tombstoned(to)) {
+    remove_tombstone(to);
+  }
+
+  if (link(local_from, local_to) < 0)
+    return -errno;
+  return 0;
 }
 
-static int pass_getxattr(const char *path, const char *name, char *value,
-                         size_t size) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  ssize_t length = lgetxattr(real_path, name, value, size);
-  return length == -1 ? -errno : (int)length;
-}
-
-static int pass_listxattr(const char *path, char *list, size_t size) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  ssize_t length = llistxattr(real_path, list, size);
-  return length == -1 ? -errno : (int)length;
-}
-
-static int pass_removexattr(const char *path, const char *name) {
-  char real_path[PATH_MAX];
-  int result = get_real_path(path, real_path);
-  if (result != 0)
-    return result;
-  return lremovexattr(real_path, name) == -1 ? -errno : 0;
-}
-
-static int pass_lock(const char *path, struct fuse_file_info *fi, int cmd,
-                     struct flock *lock) {
+static int cow_read(const char *path, char *buf, size_t size, off_t offset,
+                    struct fuse_file_info *fi) {
   (void)path;
-  return fcntl((int)fi->fh, cmd, lock) == -1 ? -errno : 0;
+  int fd = fi->fh;
+  ssize_t res = pread(fd, buf, size, offset);
+  if (res < 0)
+    return -errno;
+  return res;
 }
 
-static int pass_flock(const char *path, struct fuse_file_info *fi,
-                      int operation) {
+static int cow_write(const char *path, const char *buf, size_t size,
+                     off_t offset, struct fuse_file_info *fi) {
   (void)path;
-  return flock((int)fi->fh, operation) == -1 ? -errno : 0;
+  int fd = fi->fh;
+  ssize_t res = pwrite(fd, buf, size, offset);
+  if (res < 0)
+    return -errno;
+  return res;
 }
 
-static int pass_fallocate(const char *path, int mode, off_t offset,
-                          off_t length, struct fuse_file_info *fi) {
+static int cow_release(const char *path, struct fuse_file_info *fi) {
   (void)path;
-  return fallocate((int)fi->fh, mode, offset, length) == -1 ? -errno : 0;
+  close(fi->fh);
+  return 0;
 }
 
-static ssize_t pass_copy_file_range(const char *path_in,
-                                    struct fuse_file_info *fi_in,
-                                    off_t offset_in, const char *path_out,
-                                    struct fuse_file_info *fi_out,
-                                    off_t offset_out, size_t size, int flags) {
-  (void)path_in;
-  (void)path_out;
-  ssize_t result = copy_file_range((int)fi_in->fh, &offset_in, (int)fi_out->fh,
-                                   &offset_out, size, flags);
-  return result == -1 ? -errno : result;
+static int cow_mkdir(const char *path, mode_t mode) {
+  (void)mode;
+  char local_path[PATH_MAX_COMBINED];
+  char marker_path[PATH_MAX_COMBINED + 16];
+
+  // 1. Get the flat path mapping for the directory
+  get_flat_local_path(path, local_path);
+
+  // 2. Create the .dir marker filename
+  snprintf(marker_path, sizeof(marker_path), "%s.dir", local_path);
+
+  // 3. Clear any old tombstone if it was previously deleted
+  if (is_tombstoned(path)) {
+    remove_tombstone(path);
+  }
+
+  // 4. Create an empty file as the directory marker
+  int fd = open(marker_path, O_CREAT | O_WRONLY | O_TRUNC, 0666);
+  if (fd < 0)
+    return -errno;
+  close(fd);
+
+  return 0;
+}
+static int cow_create(const char *path, mode_t mode,
+                      struct fuse_file_info *fi) {
+  if (is_tombstoned(path)) {
+    remove_tombstone(path);
+  }
+
+  char local_path[PATH_MAX_COMBINED];
+  get_flat_local_path(path, local_path);
+
+  int fd = open(local_path, fi->flags | O_CREAT, mode);
+  if (fd < 0)
+    return -errno;
+  fi->fh = fd;
+  return 0;
 }
 
-static off_t pass_lseek(const char *path, off_t offset, int whence,
+static int cow_chmod(const char *path, mode_t mode, struct fuse_file_info *fi) {
+  (void)fi;
+  char local_path[PATH_MAX_COMBINED];
+  int res = ensure_local(path, local_path);
+  if (res < 0)
+    return res;
+
+  if (chmod(local_path, mode) < 0)
+    return -errno;
+  return 0;
+}
+
+static int cow_chown(const char *path, uid_t uid, gid_t gid,
+                     struct fuse_file_info *fi) {
+  (void)fi;
+  char local_path[PATH_MAX_COMBINED];
+  int res = ensure_local(path, local_path);
+  if (res < 0)
+    return res;
+
+  if (chown(local_path, uid, gid) < 0)
+    return -errno;
+  return 0;
+}
+
+static int cow_utimens(const char *path, const struct timespec tv[2],
+                       struct fuse_file_info *fi) {
+  (void)fi;
+  char local_path[PATH_MAX_COMBINED];
+  int res = ensure_local(path, local_path);
+  if (res < 0)
+    return res;
+
+  if (utimensat(AT_FDCWD, local_path, tv, 0) < 0)
+    return -errno;
+  return 0;
+}
+
+static int cow_truncate(const char *path, off_t size,
                         struct fuse_file_info *fi) {
-  (void)path;
-  off_t result = lseek((int)fi->fh, offset, whence);
-  return result == -1 ? -errno : result;
+  (void)fi;
+  char local_path[PATH_MAX_COMBINED];
+  int res = ensure_local(path, local_path);
+  if (res < 0)
+    return res;
+
+  if (truncate(local_path, size) < 0)
+    return -errno;
+  return 0;
 }
 
-static const struct fuse_operations pass_oper = {
-    .getattr = pass_getattr,
-    .readlink = pass_readlink,
-    .mknod = pass_mknod,
-    .mkdir = pass_mkdir,
-    .unlink = pass_unlink,
-    .rmdir = pass_rmdir,
-    .symlink = pass_symlink,
-    .rename = pass_rename,
-    .link = pass_link,
-    .chmod = pass_chmod,
-    .chown = pass_chown,
-    .truncate = pass_truncate,
-    .utimens = pass_utimens,
-    .open = pass_open,
-    .create = pass_create,
-    .read = pass_read,
-    .write = pass_write,
-    .statfs = pass_statfs,
-    .release = pass_release,
-    .flush = pass_flush,
-    .fsync = pass_fsync,
-    .opendir = pass_opendir,
-    .readdir = pass_readdir,
-    .releasedir = pass_releasedir,
-    .fsyncdir = pass_fsyncdir,
-    .access = pass_access,
-    .setxattr = pass_setxattr,
-    .getxattr = pass_getxattr,
-    .listxattr = pass_listxattr,
-    .removexattr = pass_removexattr,
-    .lock = pass_lock,
-    .flock = pass_flock,
-    .fallocate = pass_fallocate,
-    .copy_file_range = pass_copy_file_range,
-    .lseek = pass_lseek,
+static int cow_unlink(const char *path) {
+  char local_path[PATH_MAX_COMBINED];
+  get_flat_local_path(path, local_path);
+
+  unlink(local_path);
+  return create_tombstone(path);
+}
+
+static int cow_rmdir(const char *path) {
+  char local_path[PATH_MAX_COMBINED];
+  get_flat_local_path(path, local_path);
+
+  char dir_marker[PATH_MAX_COMBINED + 16];
+  snprintf(dir_marker, sizeof(dir_marker), "%s.dir", local_path);
+  unlink(dir_marker);
+
+  return create_tombstone(path);
+}
+
+static int cow_rename(const char *from, const char *to, unsigned int flags) {
+  if (flags)
+    return -EINVAL;
+
+  char local_from[PATH_MAX_COMBINED];
+  char local_to[PATH_MAX_COMBINED];
+  get_flat_local_path(from, local_from);
+  get_flat_local_path(to, local_to);
+
+  char marker_from[PATH_MAX_COMBINED + 16];
+  char marker_to[PATH_MAX_COMBINED + 16];
+  snprintf(marker_from, sizeof(marker_from), "%s.dir", local_from);
+  snprintf(marker_to, sizeof(marker_to), "%s.dir", local_to);
+
+  int is_dir = (access(marker_from, F_OK) == 0);
+
+  if (is_dir) {
+    if (rename(marker_from, marker_to) < 0)
+      return -errno;
+  } else {
+    if (rename(local_from, local_to) < 0)
+      return -errno;
+  }
+
+  if (is_dir) {
+    DIR *dir = opendir(g_local_path);
+    if (dir) {
+      struct dirent *entry;
+      char prefix_from[PATH_MAX_COMBINED];
+      char prefix_to[PATH_MAX_COMBINED];
+
+      const char *f_clean = (from[0] == '/') ? from + 1 : from;
+      const char *t_clean = (to[0] == '/') ? to + 1 : to;
+      snprintf(prefix_from, sizeof(prefix_from), "_%s_", f_clean);
+      snprintf(prefix_to, sizeof(prefix_to), "_%s_", t_clean);
+
+      size_t p_len = strlen(prefix_from);
+
+// Define a large buffer to satisfy the compiler's theoretical path limits
+#define PATH_MAX_LARGE (PATH_MAX * 4)
+
+      while ((entry = readdir(dir)) != NULL) {
+        if (strncmp(entry->d_name, prefix_from, p_len) == 0) {
+          char old_child_path[PATH_MAX_LARGE];
+          char new_child_path[PATH_MAX_LARGE];
+
+          snprintf(old_child_path, sizeof(old_child_path), "%s/%s",
+                   g_local_path, entry->d_name);
+          snprintf(new_child_path, sizeof(new_child_path), "%s/%s%s",
+                   g_local_path, prefix_to, entry->d_name + p_len);
+
+          rename(old_child_path, new_child_path);
+        }
+      }
+#undef PATH_MAX_LARGE
+      closedir(dir);
+    }
+  }
+
+  remove_tombstone(to);
+  create_tombstone(from);
+  return 0;
+}
+static int cow_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
+                       off_t offset, struct fuse_file_info *fi,
+                       enum fuse_readdir_flags flags) {
+  (void)offset;
+  (void)fi;
+  (void)flags;
+
+  filler(buf, ".", NULL, 0, 0);
+  filler(buf, "..", NULL, 0, 0);
+
+  char **seen = NULL;
+  size_t seen_count = 0;
+  size_t seen_capacity = 0;
+
+#define ADD_SEEN(name)                                                         \
+  do {                                                                         \
+    int found = 0;                                                             \
+    for (size_t i = 0; i < seen_count; i++) {                                  \
+      if (strcmp(seen[i], (name)) == 0) {                                      \
+        found = 1;                                                             \
+        break;                                                                 \
+      }                                                                        \
+    }                                                                          \
+    if (!found) {                                                              \
+      if (seen_count >= seen_capacity) {                                       \
+        seen_capacity = seen_capacity == 0 ? 32 : seen_capacity * 2;           \
+        seen = realloc(seen, seen_capacity * sizeof(char *));                  \
+      }                                                                        \
+      seen[seen_count++] = strdup(name);                                       \
+      filler(buf, (name), NULL, 0, 0);                                         \
+    }                                                                          \
+  } while (0)
+
+  // 1. Scan the local overlay directory
+  DIR *d_local = opendir(g_local_path);
+  if (d_local) {
+    struct dirent *entry;
+    char prefix[PATH_MAX_COMBINED];
+    const char *p_clean = (path[0] == '/') ? path + 1 : path;
+
+    if (strlen(p_clean) == 0) {
+      while ((entry = readdir(d_local)) != NULL) {
+        if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+          continue;
+
+        // If it's a tombstone or a directory marker, ignore it here
+        // but keep track of it so we don't list the underlying source file
+        if (strstr(entry->d_name, ".deleted") != NULL ||
+            strstr(entry->d_name, ".dir") != NULL) {
+          char name_buf[PATH_MAX];
+          strncpy(name_buf, entry->d_name, sizeof(name_buf));
+          char *dot = strchr(name_buf, '.');
+          if (dot)
+            *dot = '\0';
+
+          // Add it to our "seen" track list so the source runner skips it,
+          // but DO NOT call filler() to expose it to the user yet
+          if (strlen(name_buf) > 0) {
+            int found = 0;
+            for (size_t i = 0; i < seen_count; i++) {
+              if (strcmp(seen[i], name_buf) == 0) {
+                found = 1;
+                break;
+              }
+            }
+            if (!found) {
+              if (seen_count >= seen_capacity) {
+                seen_capacity = seen_capacity == 0 ? 32 : seen_capacity * 2;
+                seen = realloc(seen, seen_capacity * sizeof(char *));
+              }
+              seen[seen_count++] = strdup(name_buf);
+            }
+          }
+          continue;
+        }
+
+        if (strstr(entry->d_name, "_") == NULL) {
+          ADD_SEEN(entry->d_name);
+        }
+      }
+    } else {
+      snprintf(prefix, sizeof(prefix), "_%s_", p_clean);
+      size_t p_len = strlen(prefix);
+      while ((entry = readdir(d_local)) != NULL) {
+        if (strncmp(entry->d_name, prefix, p_len) == 0) {
+          const char *sub_name = entry->d_name + p_len;
+
+          if (strstr(sub_name, ".deleted") != NULL ||
+              strstr(sub_name, ".dir") != NULL) {
+            char name_buf[PATH_MAX];
+            strncpy(name_buf, sub_name, sizeof(name_buf));
+            char *dot = strchr(name_buf, '.');
+            if (dot)
+              *dot = '\0';
+
+            if (strlen(name_buf) > 0) {
+              int found = 0;
+              for (size_t i = 0; i < seen_count; i++) {
+                if (strcmp(seen[i], name_buf) == 0) {
+                  found = 1;
+                  break;
+                }
+              }
+              if (!found) {
+                if (seen_count >= seen_capacity) {
+                  seen_capacity = seen_capacity == 0 ? 32 : seen_capacity * 2;
+                  seen = realloc(seen, seen_capacity * sizeof(char *));
+                }
+                seen[seen_count++] = strdup(name_buf);
+              }
+            }
+            continue;
+          }
+
+          if (strchr(sub_name, '_') == NULL) {
+            ADD_SEEN(sub_name);
+          }
+        }
+      }
+    }
+    closedir(d_local);
+  }
+
+  // 2. Scan the read-only source directory
+  char src_dir_path[PATH_MAX_COMBINED];
+  get_source_path(path, src_dir_path);
+  DIR *d_src = opendir(src_dir_path);
+  if (d_src) {
+    struct dirent *entry;
+    while ((entry = readdir(d_src)) != NULL) {
+      if (strcmp(entry->d_name, ".") == 0 || strcmp(entry->d_name, "..") == 0)
+        continue;
+
+      // Clean up path concatenation to prevent double slashes (e.g.
+      // "//file.txt")
+      char item_path[PATH_MAX_COMBINED];
+      if (strcmp(path, "/") == 0) {
+        snprintf(item_path, sizeof(item_path), "/%s", entry->d_name);
+      } else {
+        snprintf(item_path, sizeof(item_path), "%s/%s", path, entry->d_name);
+      }
+
+      // Fallback safety check: verify against our tracker AND the tombstone
+      // check
+      if (!is_tombstoned(item_path)) {
+        ADD_SEEN(entry->d_name);
+      }
+    }
+    closedir(d_src);
+  }
+
+  for (size_t i = 0; i < seen_count; i++) {
+    free(seen[i]);
+  }
+  free(seen);
+  return 0;
+}
+/* -------------------------------------------------------------------------- */
+/*                                Initialization                              */
+/* -------------------------------------------------------------------------- */
+
+static struct fuse_operations pass_oper = {
+    .getattr = cow_getattr,
+    .open = cow_open,
+    .read = cow_read,
+    .write = cow_write,
+    .release = cow_release,
+    .mkdir = cow_mkdir,
+    .create = cow_create,
+    .chmod = cow_chmod,
+    .chown = cow_chown,
+    .utimens = cow_utimens,
+    .truncate = cow_truncate,
+    .unlink = cow_unlink,
+    .rmdir = cow_rmdir,
+    .rename = cow_rename,
+    .readdir = cow_readdir,
+    .symlink = cow_symlink,
+    .readlink = cow_readlink,
+    .link = cow_link,
 };
 
 int main(int argc, char *argv[]) {
-  if (argc < 3) {
-    fprintf(stderr, "usage: %s <source-dir> <name> [FUSE options] \n", argv[0]);
-    return 2;
+  if (argc < 4) {
+    fprintf(stderr,
+            "Usage: %s <source_dir> <local_overlay_dir> <mountpoint> "
+            "[FUSE_OPTIONS]\n",
+            argv[0]);
+    return EXIT_FAILURE;
   }
 
-  sb_append_cstr(&destination, proxy_loc);
-  sb_append_null(&destination);
-  nob_mkdir_if_not_exists(destination.items);
-  destination.count--;
-  sb_append_cstr(&destination, argv[2]);
-  sb_append_null(&destination);
-  nob_mkdir_if_not_exists(destination.items);
-
-  sb_append_cstr(&destination_local, proxy_loc);
-  sb_append_cstr(&destination_local, argv[2]);
-  sb_append_cstr(&destination_local, "_local");
-  sb_append_null(&destination_local);
-  nob_mkdir_if_not_exists(destination_local.items);
-
-  sb_append_cstr(&source, argv[1]);
-  sb_append_null(&source);
-
-  if (getcwd(cwd, sizeof(cwd)) == NULL) {
-    perror("getcwd() error");
-    return 1;
+  if (realpath(argv[1], g_source_path) == NULL) {
+    perror("Failed to resolve source path");
+    return EXIT_FAILURE;
+  }
+  if (realpath(argv[2], g_local_path) == NULL) {
+    perror("Failed to resolve local path");
+    return EXIT_FAILURE;
   }
 
-  argv[1] = "-f";
-  argv[2] = destination.items;
+  int fuse_argc = argc - 2;
+  char **fuse_argv = malloc((fuse_argc + 1) * sizeof(char *));
+  if (!fuse_argv) {
+    perror("Failed to allocate memory");
+    return EXIT_FAILURE;
+  }
 
-  return fuse_main(argc, argv, &pass_oper, NULL);
+  fuse_argv[0] = argv[0];
+  fuse_argv[1] = argv[3];
+  for (int i = 4; i < argc; i++) {
+    fuse_argv[i - 2] = argv[i];
+  }
+  fuse_argv[fuse_argc] = NULL;
+
+  printf("Starting Safe CoW Filesystem...\n");
+  printf("Source (RO): %s\n", g_source_path);
+  printf("Overlay (RW): %s\n", g_local_path);
+  printf("Mounting at: %s\n", fuse_argv[1]);
+
+  return fuse_main(fuse_argc, fuse_argv, &pass_oper, NULL);
 }
