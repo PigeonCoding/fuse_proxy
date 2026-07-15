@@ -193,6 +193,8 @@ static int pass_read(const char *path, char *buf, size_t size, off_t offset,
 static int pass_write(const char *path, const char *buf, size_t size,
                       off_t offset, struct fuse_file_info *fi) {
   (void)path;
+  printf("%zu\n", strlen(buf));
+  printf("wrote '%.*s', at index %ld \n", (int)size, buf, offset);
   ssize_t result = pwrite((int)fi->fh, buf, size, offset);
   return result == -1 ? -errno : (int)result;
 }
@@ -397,7 +399,7 @@ static const struct fuse_operations pass_oper = {
 
 int main(int argc, char *argv[]) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s <source-dir> <mountpoint> [FUSE options]\\n",
+    fprintf(stderr, "usage: %s <source-dir> -f <mountpoint> [FUSE options]\\n",
             argv[0]);
     return 2;
   }
