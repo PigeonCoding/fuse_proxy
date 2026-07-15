@@ -17,11 +17,22 @@
 #include <time.h>
 #include <unistd.h>
 
-static const char *source_dir;
+#define NOB_IMPLEMENTATION
+#include "nob.h"
+
+String_Builder destination = {0};
+String_Builder destination_local = {0};
+String_Builder source = {0};
+String_Builder Temp = {0};
+String_Builder Temp2 = {0};
+static const char *proxy_loc = ".proxy/";
+char cwd[PATH_MAX] = {0};
+
+// static const char *source_dir;
 
 /* Resolve a path supplied by FUSE relative to the backing directory. */
 static int get_real_path(const char *fuse_path, char real_path[PATH_MAX]) {
-  int length = snprintf(real_path, PATH_MAX, "%s%s", source_dir, fuse_path);
+  int length = snprintf(real_path, PATH_MAX, "%s%s", source.items, fuse_path);
   return length < 0 || length >= PATH_MAX ? -ENAMETOOLONG : 0;
 }
 
@@ -190,15 +201,6 @@ static int pass_read(const char *path, char *buf, size_t size, off_t offset,
   return result == -1 ? -errno : (int)result;
 }
 
-static int pass_write(const char *path, const char *buf, size_t size,
-                      off_t offset, struct fuse_file_info *fi) {
-  (void)path;
-  printf("%zu\n", strlen(buf));
-  printf("wrote '%.*s', at index %ld \n", (int)size, buf, offset);
-  ssize_t result = pwrite((int)fi->fh, buf, size, offset);
-  return result == -1 ? -errno : (int)result;
-}
-
 static int pass_statfs(const char *path, struct statvfs *stbuf) {
   char real_path[PATH_MAX];
   int result = get_real_path(path, real_path);
@@ -359,6 +361,46 @@ static off_t pass_lseek(const char *path, off_t offset, int whence,
   return result == -1 ? -errno : result;
 }
 
+static int pass_write(const char *path, const char *buf, size_t size,
+                      off_t offset, struct fuse_file_info *fi) {
+  (void)fi;
+  Temp.count = 0;
+  Temp2.count = 0;
+
+  for (const char *c = path; *c != 0; c++) {
+    if (*c != '/') {
+      sb_append(&Temp2, *c);
+    } else {
+      sb_append(&Temp2, '_');
+    }
+  }
+  sb_append_null(&Temp2);
+
+  sb_appendf(&Temp, "%s/%s/%s", cwd, destination_local.items, Temp2.items);
+
+  size_t s2 = source.count;
+  sb_appendf(&source, "%s", path);
+  printf("Copying source: %s -> %s\n", source.items, Temp.items);
+
+  if (!copy_file(source.items, Temp.items)) {
+    source.count = s2;
+    return -EIO;
+  }
+
+  int fd = open(Temp.items, O_WRONLY);
+  if (fd < 0) {
+    source.count = s2;
+    return -errno;
+  }
+
+  printf("Writing %zu bytes at offset %ld\n", size, offset);
+  ssize_t result = pwrite(fd, buf, size, offset);
+
+  close(fd);
+  source.count = s2;
+
+  return result == -1 ? -errno : (int)result;
+}
 static const struct fuse_operations pass_oper = {
     .getattr = pass_getattr,
     .readlink = pass_readlink,
@@ -399,13 +441,34 @@ static const struct fuse_operations pass_oper = {
 
 int main(int argc, char *argv[]) {
   if (argc < 3) {
-    fprintf(stderr, "usage: %s <source-dir> -f <mountpoint> [FUSE options]\\n",
-            argv[0]);
+    fprintf(stderr, "usage: %s <source-dir> <name> [FUSE options] \n", argv[0]);
     return 2;
   }
-  source_dir = argv[1];
-  argc--;
-  argv[1] = argv[0];
-  argv++;
+
+  sb_append_cstr(&destination, proxy_loc);
+  sb_append_null(&destination);
+  nob_mkdir_if_not_exists(destination.items);
+  destination.count--;
+  sb_append_cstr(&destination, argv[2]);
+  sb_append_null(&destination);
+  nob_mkdir_if_not_exists(destination.items);
+
+  sb_append_cstr(&destination_local, proxy_loc);
+  sb_append_cstr(&destination_local, argv[2]);
+  sb_append_cstr(&destination_local, "_local");
+  sb_append_null(&destination_local);
+  nob_mkdir_if_not_exists(destination_local.items);
+
+  sb_append_cstr(&source, argv[1]);
+  sb_append_null(&destination);
+
+  if (getcwd(cwd, sizeof(cwd)) == NULL) {
+    perror("getcwd() error");
+    return 1;
+  }
+
+  argv[1] = "-f";
+  argv[2] = destination.items;
+
   return fuse_main(argc, argv, &pass_oper, NULL);
 }
