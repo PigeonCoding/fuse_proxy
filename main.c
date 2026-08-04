@@ -222,7 +222,7 @@ static int ensure_local(const char *fuse_path, char *out_local_path) {
     return -errno;
 
   if (S_ISREG(st.st_mode)) {
-    return copy_file(src_path, out_local_path, st.st_mode);
+    return copy_file(src_path, out_local_path, st.st_mode & 0777);
   } else if (S_ISLNK(st.st_mode)) {
     char target[PATH_MAX];
     ssize_t len = readlink(src_path, target, sizeof(target) - 1);
@@ -330,6 +330,9 @@ static int cow_open(const char *path, struct fuse_file_info *fi) {
   }
 
   if ((fi->flags & O_ACCMODE) != O_RDONLY) {
+    if (is_tombstoned(path))
+      return -ENOENT;
+
     char local_path[PATH_MAX_BUF];
     get_flat_local_path(path, local_path);
 
@@ -479,6 +482,9 @@ static int cow_create(const char *path, mode_t mode,
   else if (is_tombstoned(path))
     return -ENOENT;
 
+  if (is_directory(path))
+    return -EISDIR;
+
   char local_path[PATH_MAX_BUF];
   get_flat_local_path(path, local_path);
 
@@ -553,6 +559,56 @@ static int cow_rmdir(const char *path) {
   return create_tombstone(path);
 }
 
+static int materialize_tree(const char *fuse_path) {
+  if (is_tombstoned(fuse_path))
+    return 0;
+
+  char src_path[PATH_MAX_COMBINED];
+  get_source_path(fuse_path, src_path);
+
+  struct stat st;
+  if (lstat(src_path, &st) < 0)
+    return -errno;
+
+  if (S_ISDIR(st.st_mode)) {
+    char marker[PATH_MAX_BUF];
+    get_local_path_with_suffix(fuse_path, ".dir", marker, sizeof(marker));
+    if (!path_exists(marker)) {
+      int fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, st.st_mode & 0777);
+      if (fd < 0)
+        return -errno;
+      close(fd);
+    }
+
+    DIR *d = opendir(src_path);
+    if (!d)
+      return -errno;
+    struct dirent *entry;
+    while ((entry = readdir(d)) != NULL) {
+      if (entry->d_name[0] == '.')
+        continue;
+      char child[PATH_MAX_COMBINED];
+      if (strcmp(fuse_path, "/") == 0)
+        snprintf(child, sizeof(child), "/%s", entry->d_name);
+      else
+        snprintf(child, sizeof(child), "%s/%s", fuse_path, entry->d_name);
+      int res = materialize_tree(child);
+      if (res < 0 && res != -ENOENT) {
+        closedir(d);
+        return res;
+      }
+    }
+    closedir(d);
+    return 0;
+  }
+
+  char local[PATH_MAX_BUF];
+  int res = ensure_local(fuse_path, local);
+  if (res < 0 && res != -ENOENT)
+    return res;
+  return 0;
+}
+
 static int cow_rename(const char *from, const char *to, unsigned int flags) {
   if (flags)
     return -EINVAL;
@@ -582,20 +638,19 @@ static int cow_rename(const char *from, const char *to, unsigned int flags) {
   get_local_path_with_suffix(to, ".dir", marker_to, sizeof(marker_to));
 
   int is_dir = is_directory(from);
+  int res = 0;
 
   if (is_dir) {
-    if (path_exists(marker_from)) {
-      rename(marker_from, marker_to);
-    } else {
-      char src_from[PATH_MAX_COMBINED];
-      get_source_path(from, src_from);
-      struct stat st;
-      if (stat(src_from, &st) == 0) {
-        int fd = open(marker_to, O_CREAT | O_WRONLY | O_TRUNC, st.st_mode);
-        if (fd >= 0)
-          close(fd);
-      }
+    char src_from[PATH_MAX_COMBINED];
+    get_source_path(from, src_from);
+    if (path_exists(src_from)) {
+      res = materialize_tree(from);
+      if (res < 0)
+        return res;
     }
+
+    if (rename(marker_from, marker_to) < 0)
+      return -errno;
 
     DIR *dir = opendir(g_local_path);
     if (dir) {
@@ -654,22 +709,28 @@ static int cow_rename(const char *from, const char *to, unsigned int flags) {
                    entry->d_name);
           snprintf(new_child, sizeof(new_child), "%s/%s%s", g_local_path,
                    prefix_to, entry->d_name + p_len);
-          rename(old_child, new_child);
+          if (rename(old_child, new_child) < 0) {
+            res = -errno;
+            break;
+          }
         }
       }
       closedir(dir);
     }
   } else {
-    int res = ensure_local(from, local_from);
+    res = ensure_local(from, local_from);
     if (res < 0)
       return res;
-    rename(local_from, local_to);
+    if (rename(local_from, local_to) < 0)
+      return -errno;
   }
 
-  if (is_exact_tombstoned(to))
-    remove_tombstone(to);
-  create_tombstone(from);
-  return 0;
+  if (res == 0) {
+    if (is_exact_tombstoned(to))
+      remove_tombstone(to);
+    create_tombstone(from);
+  }
+  return res;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -686,7 +747,7 @@ static int seen_contains(char **seen, size_t n, const char *name) {
 static int seen_add(char ***seen, size_t *count, size_t *cap,
                     const char *name) {
   if (seen_contains(*seen, *count, name))
-    return 0;
+    return 1;
   if (*count >= *cap) {
     size_t nc = (*cap == 0) ? 32 : *cap * 2;
     char **ns = realloc(*seen, nc * sizeof(char *));
