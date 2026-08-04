@@ -4,9 +4,11 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fuse.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sqlite3.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -24,47 +26,287 @@
 static char g_source_path[PATH_MAX];
 static char g_local_path[PATH_MAX];
 
+static sqlite3 *g_db;
+
+/* FUSE serves requests from multiple worker threads. The cached prepared
+ * statements and the g_db connection are NOT thread-safe by default, so all
+ * SQLite access must be serialized. */
+static pthread_mutex_t g_db_lock = PTHREAD_MUTEX_INITIALIZER;
+
 /* FIX: Global counter to avoid expensive tombstone checks when none exist */
 static int g_tombstone_count = 0;
 
 /* -------------------------------------------------------------------------- */
-/*                               Helper Functions                            */
+/*                             SQLite State Store                            */
 /* -------------------------------------------------------------------------- */
 
-static int ends_with(const char *str, const char *suffix) {
-  size_t s = strlen(str), t = strlen(suffix);
-  return s >= t && strcmp(str + s - t, suffix) == 0;
+/* Cached prepared statements for the hot paths (avoids prepare + parse on
+ * every FUSE operation, which is a large fraction of the per-op cost). */
+static sqlite3_stmt *g_st_tomb_ins, *g_st_tomb_sel, *g_st_tomb_del;
+static sqlite3_stmt *g_st_dir_sel, *g_st_dir_ups, *g_st_dir_del;
+
+static sqlite3_stmt *stmt_prepare(const char *sql) {
+  sqlite3_stmt *s = NULL;
+  if (sqlite3_prepare_v2(g_db, sql, -1, &s, NULL) != SQLITE_OK)
+    return NULL;
+  return s;
 }
+
+static int db_init(const char *dbfile) {
+  if (sqlite3_open(dbfile, &g_db) != SQLITE_OK) {
+    fprintf(stderr, "sqlite: %s\n", sqlite3_errmsg(g_db));
+    return -1;
+  }
+  char *err = NULL;
+  const char *schema =
+      "CREATE TABLE IF NOT EXISTS tombstones(path TEXT PRIMARY KEY);"
+      "CREATE TABLE IF NOT EXISTS dirs("
+      "  path TEXT PRIMARY KEY,"
+      "  mode INTEGER NOT NULL DEFAULT 0"
+      ");";
+  if (sqlite3_exec(g_db, schema, NULL, NULL, &err) != SQLITE_OK) {
+    fprintf(stderr, "sqlite schema: %s\n", err);
+    sqlite3_free(err);
+    return -1;
+  }
+
+  /* Bulk write speed: WAL avoids the delete-journal file per transaction and
+   * synchronous=OFF skips the fsync on every commit. For an ephemeral CoW
+   * overlay this is the dominant cost (e.g. `rm -r` on a large directory). */
+  sqlite3_exec(g_db, "PRAGMA journal_mode=WAL; PRAGMA synchronous=OFF;",
+               NULL, NULL, NULL);
+
+  g_st_tomb_ins = stmt_prepare("INSERT INTO tombstones(path) VALUES(?1) "
+                               "ON CONFLICT(path) DO NOTHING");
+  g_st_tomb_sel = stmt_prepare("SELECT 1 FROM tombstones WHERE path=?1");
+  g_st_tomb_del = stmt_prepare("DELETE FROM tombstones WHERE path=?1");
+  g_st_dir_sel =
+      stmt_prepare("SELECT mode FROM dirs WHERE path=?1");
+  g_st_dir_ups = stmt_prepare("INSERT INTO dirs(path, mode) VALUES(?1, ?2) "
+                              "ON CONFLICT(path) DO UPDATE "
+                              "SET mode=excluded.mode");
+  g_st_dir_del = stmt_prepare("DELETE FROM dirs WHERE path=?1");
+
+  return 0;
+}
+
+static void db_close(void) {
+  if (g_db) {
+    sqlite3_finalize(g_st_tomb_ins);
+    sqlite3_finalize(g_st_tomb_sel);
+    sqlite3_finalize(g_st_tomb_del);
+    sqlite3_finalize(g_st_dir_sel);
+    sqlite3_finalize(g_st_dir_ups);
+    sqlite3_finalize(g_st_dir_del);
+    sqlite3_close(g_db);
+    g_db = NULL;
+  }
+}
+
+/* Normalise a fuse path to its canonical form used as a DB key:
+ * leading '/', no trailing '/' (except root is just "/"). */
+static void canon_path(const char *path, char *out, size_t out_size) {
+  if (path[0] == '\0') {
+    snprintf(out, out_size, "/");
+    return;
+  }
+  size_t len = strlen(path);
+  while (len > 1 && path[len - 1] == '/')
+    len--;
+  if (len >= out_size)
+    len = out_size - 1;
+  memcpy(out, path, len);
+  out[len] = '\0';
+}
+
+static int db_is_tombstoned(const char *path) {
+  int row;
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_tomb_sel, 1, path, -1, SQLITE_STATIC);
+  int rc = sqlite3_step(g_st_tomb_sel);
+  sqlite3_reset(g_st_tomb_sel);
+  row = (rc == SQLITE_ROW);
+  pthread_mutex_unlock(&g_db_lock);
+  return row;
+}
+
+static int db_create_tombstone(const char *path) {
+  int r = -1;
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_tomb_ins, 1, path, -1, SQLITE_STATIC);
+  int rc = sqlite3_step(g_st_tomb_ins);
+  sqlite3_reset(g_st_tomb_ins);
+  if (rc == SQLITE_DONE) {
+    g_tombstone_count++;
+    r = 0;
+  }
+  pthread_mutex_unlock(&g_db_lock);
+  return r;
+}
+
+static void db_remove_tombstone(const char *path) {
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_tomb_del, 1, path, -1, SQLITE_STATIC);
+  sqlite3_step(g_st_tomb_del);
+  if (sqlite3_changes(g_db) > 0 && g_tombstone_count > 0)
+    g_tombstone_count--;
+  sqlite3_reset(g_st_tomb_del);
+  pthread_mutex_unlock(&g_db_lock);
+}
+
+static int db_dir_get(const char *path, mode_t *mode_out) {
+  int exists;
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_dir_sel, 1, path, -1, SQLITE_STATIC);
+  exists = (sqlite3_step(g_st_dir_sel) == SQLITE_ROW);
+  if (exists && mode_out)
+    *mode_out = sqlite3_column_int(g_st_dir_sel, 0);
+  sqlite3_reset(g_st_dir_sel);
+  pthread_mutex_unlock(&g_db_lock);
+  return exists;
+}
+
+static int db_is_dir(const char *path) { return db_dir_get(path, NULL); }
+
+static int db_set_dir(const char *path, mode_t mode) {
+  int r;
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_dir_ups, 1, path, -1, SQLITE_STATIC);
+  sqlite3_bind_int(g_st_dir_ups, 2, mode & 0777);
+  int rc = sqlite3_step(g_st_dir_ups);
+  sqlite3_reset(g_st_dir_ups);
+  r = (rc == SQLITE_DONE) ? 0 : -1;
+  pthread_mutex_unlock(&g_db_lock);
+  return r;
+}
+
+static void db_remove_dir(const char *path) {
+  pthread_mutex_lock(&g_db_lock);
+  sqlite3_bind_text(g_st_dir_del, 1, path, -1, SQLITE_STATIC);
+  sqlite3_step(g_st_dir_del);
+  sqlite3_reset(g_st_dir_del);
+  pthread_mutex_unlock(&g_db_lock);
+}
+
+/* Visit every direct child (single path component) of `canon` stored in the
+ * given table. Returns 1 if cb requested to stop, else 0. */
+static int db_visit_children(const char *table, const char *canon,
+                             int (*cb)(const char *child, void *u),
+                             void *u) {
+  int stop = 0;
+  pthread_mutex_lock(&g_db_lock);
+  char sql[128];
+  snprintf(sql, sizeof(sql), "SELECT path FROM %s WHERE path LIKE ?1", table);
+  sqlite3_stmt *stmt;
+  if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) == SQLITE_OK) {
+    char pattern[PATH_MAX_BUF];
+    if (strcmp(canon, "/") == 0)
+      snprintf(pattern, sizeof(pattern), "/%%");
+    else
+      snprintf(pattern, sizeof(pattern), "%s/%%", canon);
+    sqlite3_bind_text(stmt, 1, pattern, -1, SQLITE_STATIC);
+
+    size_t off = (strcmp(canon, "/") == 0) ? 1 : strlen(canon) + 1;
+    while (sqlite3_step(stmt) == SQLITE_ROW) {
+      const char *p = (const char *)sqlite3_column_text(stmt, 0);
+      if (!p)
+        continue;
+      const char *child = p + off;
+      if (*child == '\0' || strchr(child, '/'))
+        continue;
+      if (cb(child, u)) {
+        stop = 1;
+        break;
+      }
+    }
+    sqlite3_finalize(stmt);
+  }
+  pthread_mutex_unlock(&g_db_lock);
+  return stop;
+}
+
+static void db_rename_prefix(const char *table, const char *from,
+                             const char *to) {
+  pthread_mutex_lock(&g_db_lock);
+  char sql[128];
+  snprintf(sql, sizeof(sql), "SELECT path FROM %s", table);
+  sqlite3_stmt *stmt;
+  if (sqlite3_prepare_v2(g_db, sql, -1, &stmt, NULL) != SQLITE_OK) {
+    pthread_mutex_unlock(&g_db_lock);
+    return;
+  }
+
+  size_t flen = strlen(from);
+  char **paths = NULL;
+  size_t n = 0, cap = 0;
+  while (sqlite3_step(stmt) == SQLITE_ROW) {
+    const char *p = (const char *)sqlite3_column_text(stmt, 0);
+    if (!p)
+      continue;
+    if (!(strcmp(p, from) == 0 ||
+          (strncmp(p, from, flen) == 0 && p[flen] == '/')))
+      continue;
+    if (n >= cap) {
+      size_t nc = cap == 0 ? 32 : cap * 2;
+      char **ns = realloc(paths, nc * sizeof(char *));
+      if (!ns)
+        break;
+      paths = ns;
+      cap = nc;
+    }
+    paths[n++] = strdup(p);
+  }
+  sqlite3_finalize(stmt);
+
+  char upd[128];
+  snprintf(upd, sizeof(upd), "UPDATE %s SET path=?1 WHERE path=?2", table);
+  for (size_t i = 0; i < n; i++) {
+    sqlite3_stmt *us;
+    if (sqlite3_prepare_v2(g_db, upd, -1, &us, NULL) != SQLITE_OK) {
+      free(paths[i]);
+      continue;
+    }
+    char new_path[PATH_MAX_COMBINED];
+    snprintf(new_path, sizeof(new_path), "%s%s", to, paths[i] + flen);
+    sqlite3_bind_text(us, 1, new_path, -1, SQLITE_STATIC);
+    sqlite3_bind_text(us, 2, paths[i], -1, SQLITE_STATIC);
+    sqlite3_step(us);
+    sqlite3_finalize(us);
+    free(paths[i]);
+  }
+  free(paths);
+  pthread_mutex_unlock(&g_db_lock);
+}
+
+/* -------------------------------------------------------------------------- */
+/*                               Helper Functions                            */
+/* -------------------------------------------------------------------------- */
 
 static int path_exists(const char *path) {
   struct stat st;
   return lstat(path, &st) == 0;
 }
 
-static void get_local_path_with_suffix(const char *fuse_path,
-                                       const char *suffix, char *out_path,
-                                       size_t out_size) {
+/* Unused: kept for reference of the original flat-name encoding. */
+static void get_flat_local_path(const char *fuse_path, char *out_path) {
   char flat_name[PATH_MAX];
   size_t i = 0;
   const char *p = (fuse_path[0] == '/') ? fuse_path + 1 : fuse_path;
 
   size_t len = strlen(p);
-  while (len > 0 && p[len - 1] == '/') {
+  while (len > 0 && p[len - 1] == '/')
     len--;
-  }
 
   if (len == 0) {
-    snprintf(out_path, out_size, "%s%s", g_local_path, suffix);
+    snprintf(out_path, PATH_MAX_BUF, "%s", g_local_path);
     return;
   }
 
   while (len > 0 && i < PATH_MAX - 1) {
     if (*p == '/') {
       flat_name[i++] = FLAT_SEPARATOR;
-      while (len > 1 && *(p + 1) == '/') {
-        p++;
-        len--;
-      }
+      while (len > 1 && *(p + 1) == '/')
+        p++, len--;
     } else {
       flat_name[i++] = *p;
     }
@@ -73,11 +315,7 @@ static void get_local_path_with_suffix(const char *fuse_path,
   }
   flat_name[i] = '\0';
 
-  snprintf(out_path, out_size, "%s/%s%s", g_local_path, flat_name, suffix);
-}
-
-static void get_flat_local_path(const char *fuse_path, char *out_path) {
-  get_local_path_with_suffix(fuse_path, "", out_path, PATH_MAX_BUF);
+  snprintf(out_path, PATH_MAX_BUF, "%s/%s", g_local_path, flat_name);
 }
 
 static void get_source_path(const char *fuse_path, char *out_path) {
@@ -85,55 +323,44 @@ static void get_source_path(const char *fuse_path, char *out_path) {
 }
 
 static int is_exact_tombstoned(const char *fuse_path) {
-  char tomb_path[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".deleted", tomb_path,
-                             sizeof(tomb_path));
-  return path_exists(tomb_path);
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  return db_is_tombstoned(canon);
 }
 
 static int is_tombstoned(const char *fuse_path) {
-  /* FIX: Instant return if no tombstones exist in the overlay */
   if (g_tombstone_count == 0)
     return 0;
-
   if (is_exact_tombstoned(fuse_path))
     return 1;
 
-  char path_buf[PATH_MAX];
-  strncpy(path_buf, fuse_path, sizeof(path_buf) - 1);
-  path_buf[sizeof(path_buf) - 1] = '\0';
-
-  char *slash;
-  while ((slash = strrchr(path_buf, '/')) != NULL) {
-    *slash = '\0';
-    if (is_exact_tombstoned(path_buf))
+  char buf[PATH_MAX];
+  snprintf(buf, sizeof(buf), "%s", fuse_path);
+  while (buf[0] && strcmp(buf, "/") != 0) {
+    char *slash = strrchr(buf, '/');
+    if (!slash)
+      break;
+    if (slash == buf) {
+      buf[1] = '\0';
+    } else {
+      *slash = '\0';
+    }
+    if (is_exact_tombstoned(buf))
       return 1;
-    if (path_buf[0] == '\0')
-      break; /* Reached root */
   }
   return 0;
 }
 
 static int create_tombstone(const char *fuse_path) {
-  char tomb_path[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".deleted", tomb_path,
-                             sizeof(tomb_path));
-  int fd = open(tomb_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
-  if (fd < 0)
-    return -errno;
-  close(fd);
-  g_tombstone_count++;
-  return 0;
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  return db_create_tombstone(canon);
 }
 
 static void remove_tombstone(const char *fuse_path) {
-  char tomb_path[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".deleted", tomb_path,
-                             sizeof(tomb_path));
-  if (unlink(tomb_path) == 0) {
-    if (g_tombstone_count > 0)
-      g_tombstone_count--;
-  }
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  db_remove_tombstone(canon);
 }
 
 static int copy_file(const char *src, const char *dst, mode_t mode) {
@@ -179,19 +406,14 @@ static int copy_file(const char *src, const char *dst, mode_t mode) {
 }
 
 static int is_directory(const char *fuse_path) {
-  struct stat st;
-  char local_path[PATH_MAX_BUF];
-  get_flat_local_path(fuse_path, local_path);
-  if (lstat(local_path, &st) == 0 && S_ISDIR(st.st_mode))
-    return 1;
-
-  char dir_marker[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".dir", dir_marker, sizeof(dir_marker));
-  if (path_exists(dir_marker))
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  if (db_is_dir(canon))
     return 1;
 
   char src_path[PATH_MAX_COMBINED];
   get_source_path(fuse_path, src_path);
+  struct stat st;
   if (lstat(src_path, &st) == 0 && S_ISDIR(st.st_mode))
     return 1;
 
@@ -204,15 +426,15 @@ static int ensure_local(const char *fuse_path, char *out_local_path) {
   if (path_exists(out_local_path))
     return 0;
 
-  char dir_marker[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".dir", dir_marker, sizeof(dir_marker));
-  if (path_exists(dir_marker)) {
-    get_local_path_with_suffix(fuse_path, ".dir", out_local_path, PATH_MAX_BUF);
-    return 0;
-  }
-
   if (is_tombstoned(fuse_path))
     return -ENOENT;
+
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  if (db_is_dir(canon)) {
+    /* A virtual directory has no backing file. */
+    return -EISDIR;
+  }
 
   char src_path[PATH_MAX_COMBINED];
   get_source_path(fuse_path, src_path);
@@ -232,11 +454,7 @@ static int ensure_local(const char *fuse_path, char *out_local_path) {
     if (symlink(target, out_local_path) < 0)
       return -errno;
   } else if (S_ISDIR(st.st_mode)) {
-    int fd = open(dir_marker, O_CREAT | O_WRONLY | O_TRUNC, st.st_mode);
-    if (fd < 0)
-      return -errno;
-    close(fd);
-    get_local_path_with_suffix(fuse_path, ".dir", out_local_path, PATH_MAX_BUF);
+    return -EISDIR;
   }
 
   return 0;
@@ -250,11 +468,16 @@ static int get_real_path(const char *fuse_path, char *out_path) {
   if (path_exists(out_path))
     return 0;
 
-  char dir_marker[PATH_MAX_BUF];
-  get_local_path_with_suffix(fuse_path, ".dir", dir_marker, sizeof(dir_marker));
-  if (path_exists(dir_marker)) {
-    get_local_path_with_suffix(fuse_path, ".dir", out_path, PATH_MAX_BUF);
-    return 0;
+  char canon[PATH_MAX];
+  canon_path(fuse_path, canon, sizeof(canon));
+  if (db_is_dir(canon)) {
+    char src_path[PATH_MAX_COMBINED];
+    get_source_path(fuse_path, src_path);
+    if (path_exists(src_path)) {
+      snprintf(out_path, PATH_MAX_BUF, "%s", src_path);
+      return 0;
+    }
+    return -ENOENT;
   }
 
   get_source_path(fuse_path, out_path);
@@ -276,16 +499,17 @@ static int cow_getattr(const char *path, struct stat *stbuf,
 
   char local_path[PATH_MAX_BUF];
   get_flat_local_path(path, local_path);
-
   if (lstat(local_path, stbuf) == 0)
     return 0;
 
-  char dir_marker[PATH_MAX_BUF];
-  get_local_path_with_suffix(path, ".dir", dir_marker, sizeof(dir_marker));
-  if (lstat(dir_marker, stbuf) == 0) {
-    stbuf->st_mode = S_IFDIR | (stbuf->st_mode & 0777);
-    stbuf->st_size = 0;
+  char canon[PATH_MAX];
+  canon_path(path, canon, sizeof(canon));
+  mode_t dirmode = 0;
+  if (db_dir_get(canon, &dirmode)) {
+    memset(stbuf, 0, sizeof(*stbuf));
+    stbuf->st_mode = S_IFDIR | (dirmode & 0777);
     stbuf->st_nlink = 2;
+    stbuf->st_size = 0;
     return 0;
   }
 
@@ -321,6 +545,8 @@ static int cow_open(const char *path, struct fuse_file_info *fi) {
     int res = get_real_path(path, real_path);
     if (res < 0)
       return res;
+    if (is_directory(path) && !path_exists(real_path))
+      return -EISDIR;
 
     int fd = open(real_path, fi->flags);
     if (fd < 0)
@@ -336,8 +562,6 @@ static int cow_open(const char *path, struct fuse_file_info *fi) {
     char local_path[PATH_MAX_BUF];
     get_flat_local_path(path, local_path);
 
-    /* FIX: If O_TRUNC is set, don't copy original file; just create empty
-     * locally */
     if (fi->flags & O_TRUNC) {
       int fd = open(local_path, fi->flags | O_CREAT, 0644);
       if (fd < 0)
@@ -438,9 +662,13 @@ static int cow_write(const char *path, const char *buf, size_t size,
 }
 
 static int cow_flush(const char *path, struct fuse_file_info *fi) {
+  /* flush is invoked on every close(), even for read-only descriptors.
+   * Calling fsync() here forces a full disk sync per file close, which makes
+   * write-heavy workloads (e.g. `bun install`) extremely slow on a spinning
+   * HDD. There is no requirement to fsync here: explicit durability is handled
+   * by cow_fsync (FUSE_FSYNC), which the kernel sends on real fsync() calls. */
   (void)path;
-  if (fsync(fi->fh) < 0)
-    return -errno;
+  (void)fi;
   return 0;
 }
 
@@ -448,8 +676,10 @@ static int cow_fsync(const char *path, int isdatasync,
                      struct fuse_file_info *fi) {
   (void)path;
   (void)isdatasync;
-  if (fsync(fi->fh) < 0)
-    return -errno;
+  if (fi && fi->fh) {
+    if (fsync(fi->fh) < 0)
+      return -errno;
+  }
   return 0;
 }
 
@@ -465,14 +695,9 @@ static int cow_mkdir(const char *path, mode_t mode) {
   else if (is_tombstoned(path))
     return -ENOENT;
 
-  char marker_path[PATH_MAX_BUF];
-  get_local_path_with_suffix(path, ".dir", marker_path, sizeof(marker_path));
-
-  int fd = open(marker_path, O_CREAT | O_WRONLY | O_TRUNC, mode);
-  if (fd < 0)
-    return -errno;
-  close(fd);
-  return 0;
+  char canon[PATH_MAX];
+  canon_path(path, canon, sizeof(canon));
+  return db_set_dir(canon, mode);
 }
 
 static int cow_create(const char *path, mode_t mode,
@@ -497,6 +722,13 @@ static int cow_create(const char *path, mode_t mode,
 
 static int cow_chmod(const char *path, mode_t mode, struct fuse_file_info *fi) {
   (void)fi;
+  char canon[PATH_MAX];
+  canon_path(path, canon, sizeof(canon));
+  if (is_directory(path)) {
+    if (db_is_dir(canon))
+      return db_set_dir(canon, mode);
+    return 0;
+  }
   char local_path[PATH_MAX_BUF];
   int res = ensure_local(path, local_path);
   if (res < 0)
@@ -509,6 +741,8 @@ static int cow_chmod(const char *path, mode_t mode, struct fuse_file_info *fi) {
 static int cow_chown(const char *path, uid_t uid, gid_t gid,
                      struct fuse_file_info *fi) {
   (void)fi;
+  if (is_directory(path))
+    return 0;
   char local_path[PATH_MAX_BUF];
   int res = ensure_local(path, local_path);
   if (res < 0)
@@ -521,6 +755,8 @@ static int cow_chown(const char *path, uid_t uid, gid_t gid,
 static int cow_utimens(const char *path, const struct timespec tv[2],
                        struct fuse_file_info *fi) {
   (void)fi;
+  if (is_directory(path))
+    return 0;
   char local_path[PATH_MAX_BUF];
   int res = ensure_local(path, local_path);
   if (res < 0)
@@ -552,10 +788,11 @@ static int cow_unlink(const char *path) {
 }
 
 static int cow_rmdir(const char *path) {
-  char dir_marker[PATH_MAX_BUF];
-  get_local_path_with_suffix(path, ".dir", dir_marker, sizeof(dir_marker));
-  unlink(dir_marker);
-
+  if (!is_directory(path))
+    return -ENOTDIR;
+  char canon[PATH_MAX];
+  canon_path(path, canon, sizeof(canon));
+  db_remove_dir(canon);
   return create_tombstone(path);
 }
 
@@ -571,14 +808,9 @@ static int materialize_tree(const char *fuse_path) {
     return -errno;
 
   if (S_ISDIR(st.st_mode)) {
-    char marker[PATH_MAX_BUF];
-    get_local_path_with_suffix(fuse_path, ".dir", marker, sizeof(marker));
-    if (!path_exists(marker)) {
-      int fd = open(marker, O_CREAT | O_WRONLY | O_TRUNC, st.st_mode & 0777);
-      if (fd < 0)
-        return -errno;
-      close(fd);
-    }
+    char canon[PATH_MAX];
+    canon_path(fuse_path, canon, sizeof(canon));
+    db_set_dir(canon, st.st_mode & 0777);
 
     DIR *d = opendir(src_path);
     if (!d)
@@ -615,10 +847,13 @@ static int cow_rename(const char *from, const char *to, unsigned int flags) {
   if (is_tombstoned(from))
     return -ENOENT;
 
+  char canon_from[PATH_MAX], canon_to[PATH_MAX];
+  canon_path(from, canon_from, sizeof(canon_from));
+  canon_path(to, canon_to, sizeof(canon_to));
+
   {
     char parent[PATH_MAX];
-    strncpy(parent, to, sizeof(parent) - 1);
-    parent[sizeof(parent) - 1] = '\0';
+    snprintf(parent, sizeof(parent), "%s", to);
     char *slash = strrchr(parent, '/');
     if (slash && slash != parent) {
       *slash = '\0';
@@ -632,11 +867,6 @@ static int cow_rename(const char *from, const char *to, unsigned int flags) {
   get_flat_local_path(from, local_from);
   get_flat_local_path(to, local_to);
 
-  char marker_from[PATH_MAX_BUF];
-  char marker_to[PATH_MAX_BUF];
-  get_local_path_with_suffix(from, ".dir", marker_from, sizeof(marker_from));
-  get_local_path_with_suffix(to, ".dir", marker_to, sizeof(marker_to));
-
   int is_dir = is_directory(from);
   int res = 0;
 
@@ -649,8 +879,8 @@ static int cow_rename(const char *from, const char *to, unsigned int flags) {
         return res;
     }
 
-    if (rename(marker_from, marker_to) < 0)
-      return -errno;
+    db_rename_prefix("dirs", canon_from, canon_to);
+    db_rename_prefix("tombstones", canon_from, canon_to);
 
     DIR *dir = opendir(g_local_path);
     if (dir) {
@@ -763,26 +993,68 @@ static int seen_add(char ***seen, size_t *count, size_t *cap,
   return 0;
 }
 
-static int extract_base(const char *name, char *buf, size_t bufsize) {
-  if (ends_with(name, ".deleted")) {
-    size_t len = strlen(name) - 8;
-    if (len >= bufsize)
-      return -1;
-    memcpy(buf, name, len);
-    buf[len] = '\0';
-    return 1;
+struct rdx_ctx {
+  void *buf;
+  fuse_fill_dir_t filler;
+  char **seen;
+  size_t *count;
+  size_t *cap;
+};
+
+static int rdx_emit(const char *child, void *u) {
+  struct rdx_ctx *c = u;
+  if (seen_add(&c->seen, c->count, c->cap, child) == 0) {
+    if (c->filler(c->buf, child, NULL, 0, 0))
+      return 1;
   }
-  if (ends_with(name, ".dir")) {
-    size_t len = strlen(name) - 4;
-    if (len >= bufsize)
-      return -1;
-    memcpy(buf, name, len);
-    buf[len] = '\0';
+  return 0;
+}
+
+static int rdx_suppress(const char *child, void *u) {
+  struct rdx_ctx *c = u;
+  seen_add(&c->seen, c->count, c->cap, child);
+  return 0;
+}
+
+/* Emit local content files (CoW copies / symlinks) that are direct children
+ * of the canonical directory `canon`. */
+static int content_visit_children(const char *canon,
+                                  int (*cb)(const char *child, void *u),
+                                  void *u) {
+  DIR *d = opendir(g_local_path);
+  if (!d)
     return 0;
+  struct dirent *entry;
+  size_t pre = strlen(canon); /* "/" or "/foo" */
+  int root = (pre == 1);
+
+  while ((entry = readdir(d)) != NULL) {
+    if (entry->d_name[0] == '.')
+      continue;
+
+    char dec[PATH_MAX];
+    snprintf(dec, sizeof(dec), "%s", entry->d_name);
+    for (char *q = dec; *q; q++)
+      if (*q == FLAT_SEPARATOR)
+        *q = '/';
+
+    const char *child = NULL;
+    if (root) {
+      if (!strchr(dec, '/'))
+        child = dec;
+    } else if (strncmp(dec, canon + 1, pre - 1) == 0 && dec[pre - 1] == '/') {
+      const char *rest = dec + pre;
+      if (!strchr(rest, '/'))
+        child = rest;
+    }
+    if (!child || *child == '\0')
+      continue;
+    if (cb(child, u)) {
+      closedir(d);
+      return 1;
+    }
   }
-  if (strlen(name) >= bufsize)
-    return -1;
-  strcpy(buf, name);
+  closedir(d);
   return 0;
 }
 
@@ -796,72 +1068,16 @@ static int cow_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
   filler(buf, ".", NULL, 0, 0);
   filler(buf, "..", NULL, 0, 0);
 
+  char canon[PATH_MAX];
+  canon_path(path, canon, sizeof(canon));
+
   char **seen = NULL;
   size_t seen_count = 0, seen_cap = 0;
-  char name_buf[PATH_MAX];
+  struct rdx_ctx ctx = {buf, filler, seen, &seen_count, &seen_cap};
 
-  DIR *d_local = opendir(g_local_path);
-  if (d_local) {
-    struct dirent *entry;
-
-    char p_clean_buf[PATH_MAX];
-    const char *p_clean = (path[0] == '/') ? path + 1 : path;
-    snprintf(p_clean_buf, sizeof(p_clean_buf), "%s", p_clean);
-    size_t len = strlen(p_clean_buf);
-    while (len > 0 && p_clean_buf[len - 1] == '/') {
-      p_clean_buf[len - 1] = '\0';
-      len--;
-    }
-    p_clean = p_clean_buf;
-
-    if (strlen(p_clean) == 0) {
-      while ((entry = readdir(d_local)) != NULL) {
-        if (entry->d_name[0] == '.')
-          continue;
-        int type = extract_base(entry->d_name, name_buf, sizeof(name_buf));
-        if (type < 0)
-          continue;
-        if (strchr(name_buf, FLAT_SEPARATOR))
-          continue;
-
-        if (type == 1) {
-          seen_add(&seen, &seen_count, &seen_cap, name_buf);
-        } else {
-          /* FIX: Pass NULL to filler instead of doing expensive cow_getattr
-           * calls */
-          if (seen_add(&seen, &seen_count, &seen_cap, name_buf) == 0) {
-            filler(buf, name_buf, NULL, 0, 0);
-          }
-        }
-      }
-    } else {
-      char prefix[PATH_MAX_BUF];
-      snprintf(prefix, sizeof(prefix), "%s%c", p_clean, FLAT_SEPARATOR);
-      size_t p_len = strlen(prefix);
-
-      while ((entry = readdir(d_local)) != NULL) {
-        if (entry->d_name[0] == '.')
-          continue;
-        if (strncmp(entry->d_name, prefix, p_len) != 0)
-          continue;
-        const char *sub = entry->d_name + p_len;
-        int type = extract_base(sub, name_buf, sizeof(name_buf));
-        if (type < 0)
-          continue;
-        if (strchr(name_buf, FLAT_SEPARATOR))
-          continue;
-
-        if (type == 1) {
-          seen_add(&seen, &seen_count, &seen_cap, name_buf);
-        } else {
-          if (seen_add(&seen, &seen_count, &seen_cap, name_buf) == 0) {
-            filler(buf, name_buf, NULL, 0, 0);
-          }
-        }
-      }
-    }
-    closedir(d_local);
-  }
+  db_visit_children("tombstones", canon, rdx_suppress, &ctx);
+  db_visit_children("dirs", canon, rdx_emit, &ctx);
+  content_visit_children(canon, rdx_emit, &ctx);
 
   char src_dir[PATH_MAX_COMBINED];
   get_source_path(path, src_dir);
@@ -871,22 +1087,13 @@ static int cow_readdir(const char *path, void *buf, fuse_fill_dir_t filler,
     while ((entry = readdir(d_src)) != NULL) {
       if (entry->d_name[0] == '.')
         continue;
-
-      char item_path[PATH_MAX_COMBINED];
-      if (strcmp(path, "/") == 0)
-        snprintf(item_path, sizeof(item_path), "/%s", entry->d_name);
-      else
-        snprintf(item_path, sizeof(item_path), "%s/%s", path, entry->d_name);
-
-      if (!is_tombstoned(item_path)) {
-        if (seen_add(&seen, &seen_count, &seen_cap, entry->d_name) == 0) {
-          filler(buf, entry->d_name, NULL, 0, 0);
-        }
-      }
+      if (rdx_emit(entry->d_name, &ctx))
+        break;
     }
     closedir(d_src);
   }
 
+  seen = ctx.seen;
   for (size_t i = 0; i < seen_count; i++)
     free(seen[i]);
   free(seen);
@@ -922,18 +1129,14 @@ static struct fuse_operations cow_oper = {
     .fsync = cow_fsync,
 };
 
-/* FIX: Preload tombstone count to allow fast is_tombstoned bypassing */
 static void init_tombstone_count() {
-  DIR *dir = opendir(g_local_path);
-  if (!dir)
+  sqlite3_stmt *stmt;
+  if (sqlite3_prepare_v2(g_db, "SELECT COUNT(*) FROM tombstones", -1, &stmt,
+                         NULL) != SQLITE_OK)
     return;
-  struct dirent *entry;
-  while ((entry = readdir(dir)) != NULL) {
-    if (ends_with(entry->d_name, ".deleted")) {
-      g_tombstone_count++;
-    }
-  }
-  closedir(dir);
+  if (sqlite3_step(stmt) == SQLITE_ROW)
+    g_tombstone_count = sqlite3_column_int(stmt, 0);
+  sqlite3_finalize(stmt);
 }
 
 int main(int argc, char *argv[]) {
@@ -954,6 +1157,11 @@ int main(int argc, char *argv[]) {
     return EXIT_FAILURE;
   }
 
+  char db_path[PATH_MAX_BUF];
+  snprintf(db_path, sizeof(db_path), "%s/.cow.db", g_local_path);
+  if (db_init(db_path) < 0)
+    return EXIT_FAILURE;
+
   init_tombstone_count();
 
   int fuse_argc = argc - 2;
@@ -972,7 +1180,10 @@ int main(int argc, char *argv[]) {
   printf("Starting Safe CoW Filesystem...\n");
   printf("Source (RO): %s\n", g_source_path);
   printf("Overlay (RW): %s\n", g_local_path);
+  printf("State DB: %s\n", db_path);
   printf("Mounting at: %s\n", fuse_argv[1]);
 
-  return fuse_main(fuse_argc, fuse_argv, &cow_oper, NULL);
+  int ret = fuse_main(fuse_argc, fuse_argv, &cow_oper, NULL);
+  db_close();
+  return ret;
 }
